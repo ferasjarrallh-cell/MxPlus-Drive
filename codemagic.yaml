@@ -1,6 +1,6 @@
 workflows:
   mixplus-drive:
-    name: MixPlus Drive - iOS IPA
+    name: MixPlus Drive - iOS IPA V3
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
@@ -21,10 +21,30 @@ workflows:
           git apply --check "$CM_BUILD_DIR/mixplus-drive.patch"
           git apply "$CM_BUILD_DIR/mixplus-drive.patch"
           git submodule update --init --recursive
-      - name: Build native emulator and package IPA
+      - name: V3 - Check Python, build graphics first and package IPA
         script: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
+          # Keep the actual installed Python; do not expose broken pyenv shims
+          # to Mesa's discovery of every versioned Python executable.
+          PYTHON_BIN="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.realpath(sys.executable)))')"
+          IFS=: read -r -a path_parts <<< "$PATH"
+          export PATH="$PYTHON_BIN:$HOME/.cargo/bin"
+          for part in "${path_parts[@]}"; do
+            case "${part%/}" in
+              */.pyenv/shims|*/pyenv/shims|"${PYENV_ROOT:-$HOME/.pyenv}/shims"|"") continue ;;
+            esac
+            PATH="$PATH:$part"
+          done
+          export PATH
+          hash -r
+          echo "MIXPLUS BUILD V3 - Checking Python interpreters before the long native build"
+          python3 --version
+          for minor in 16 15 14 13 12 11 10 9 8; do
+            candidate="python3.$minor"
+            if command -v "$candidate" >/dev/null 2>&1; then
+              "$candidate" --version
+            fi
+          done
           if ! command -v rustup >/dev/null 2>&1; then
             export RUSTUP_INIT_SKIP_PATH_CHECK=yes
             curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
@@ -37,6 +57,15 @@ workflows:
             command -v "$cmd" >/dev/null || { echo "Missing prerequisite: $cmd"; exit 1; }
           done
           cd "$CM_BUILD_DIR/upstream-madeira"
+          # Build the component that failed previously before the rest of the runtime.
+          # The upstream build verifies the exact source/SDK snapshot before reusing it.
+          brew install bison flex glslang
+          export PATH="$(brew --prefix bison)/bin:$PATH"
+          xcodebuild -downloadComponent MetalToolchain >/dev/null 2>&1 || true
+          export MADEIRA_RUNTIME_REUSE=1
+          echo "MIXPLUS BUILD V3 - Building KosmicKrisp first"
+          python3 tools/build/runtime-components.py build kosmickrisp
+          echo "MIXPLUS BUILD V3 - Graphics verified; building remaining native components"
           bash tools/build-ipa.sh
           test -s dist/Madeira.ipa
           unzip -tq dist/Madeira.ipa
