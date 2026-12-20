@@ -1,546 +1,52 @@
-diff --git a/app/Madeira/MixPlusBeam.swift b/app/Madeira/MixPlusBeam.swift
-new file mode 100644
---- /dev/null
-+++ b/app/Madeira/MixPlusBeam.swift
-@@ -0,0 +1,534 @@
-+// SPDX-License-Identifier: GPL-3.0-or-later
-+// MixPlus Drive additions to Madeira. Retain upstream license and notices.
-+import Foundation
-+import SwiftUI
-+import UniformTypeIdentifiers
-+import UIKit
-+
-+/// The existing Madeira runtime executes the Windows program. This layer
-+/// imports the user's own game and mods into the actual Wine C: drive.
-+enum MixPlusBeam {
-+    static let userArgument = "-userpath \"C:\\MixPlusBeam\\User\""
-+    static var root: URL { LibraryModel.drive.appendingPathComponent("MixPlusBeam", isDirectory: true) }
-+    static var userFolder: URL { root.appendingPathComponent("User", isDirectory: true) }
-+    static var mods: URL { userFolder.appendingPathComponent("mods", isDirectory: true) }
-+    static var disabled: URL { root.appendingPathComponent("DisabledMods", isDirectory: true) }
-+
-+    struct Failure: LocalizedError {
-+        var message: String
-+        var errorDescription: String? { message }
-+    }
-+
-+    static func prepareFolders() throws {
-+        for path in [mods, disabled] {
-+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
-+        }
-+    }
-+
-+    static func isGame(_ entry: LibraryEntry) -> Bool {
-+        let name = URL(fileURLWithPath: entry.relativePath).lastPathComponent.lowercased()
-+        return entry.steamAppID == nil && entry.desktop != true &&
-+            ["beamng.drive.x64.exe", "beamng.drive.exe"].contains(name)
-+    }
-+
-+    /// Prefer the actual x64 executable rather than the Windows launcher.
-+    static func locateExecutable(in folder: URL) throws -> URL {
-+        let fm = FileManager.default
-+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey]
-+        guard let scan = fm.enumerator(at: folder, includingPropertiesForKeys: keys,
-+                                      options: []) else {
-+            throw Failure(message: "تعذر قراءة مجلد اللعبة.")
-+        }
-+        var candidates: [(url: URL, rank: Int, depth: Int)] = []
-+        for case let url as URL in scan {
-+            let v = try url.resourceValues(forKeys: Set(keys))
-+            if v.isSymbolicLink == true {
-+                scan.skipDescendants()
-+                throw Failure(message: "المجلد يحتوي على روابط رمزية غير مدعومة.")
-+            }
-+            guard v.isRegularFile == true else { continue }
-+            let name = url.lastPathComponent.lowercased()
-+            guard name == "beamng.drive.x64.exe" || name == "beamng.drive.exe" else { continue }
-+            let parent = url.deletingLastPathComponent()
-+            let gameRoot = parent.lastPathComponent.lowercased() == "bin64" ? parent.deletingLastPathComponent() : parent
-+            var isDir: ObjCBool = false
-+            guard fm.fileExists(atPath: gameRoot.appendingPathComponent("content").path, isDirectory: &isDir),
-+                  isDir.boolValue else { continue }
-+            candidates.append((url, name == "beamng.drive.x64.exe" ? 0 : 1, url.pathComponents.count))
-+        }
-+        guard let best = candidates.sorted(by: { a, b in
-+            if a.rank != b.rank { return a.rank < b.rank }
-+            if a.depth != b.depth { return a.depth < b.depth }
-+            return a.url.path < b.url.path
-+        }).first else {
-+            throw Failure(message: "لم أعثر على ملف BeamNG.drive التنفيذي ومجلد content. اختر مجلد اللعبة الكامل أو ZIP لنسختك الأصلية.")
-+        }
-+        return best.url
-+    }
-+
-+    /// Runs off the main thread. Never overwrites an existing game; a failed
-+    /// import only removes the new staging directory. Keeps ZIP64 support
-+    /// and CRC/path validation from the existing ItchArchive implementation.
-+    static func importGame(_ source: URL, progress: (Double?) -> Void) throws -> String {
-+        let fm = FileManager.default
-+        let scope = source.startAccessingSecurityScopedResource()
-+        defer { if scope { source.stopAccessingSecurityScopedResource() } }
-+        let games = LibraryModel.drive.appendingPathComponent("Games", isDirectory: true)
-+        try fm.createDirectory(at: games, withIntermediateDirectories: true)
-+        let id = UUID().uuidString.lowercased()
-+        let stage = games.appendingPathComponent(".mixplus-import-" + id, isDirectory: true)
-+        let standard = games.appendingPathComponent("BeamNG.drive", isDirectory: true)
-+        let target = fm.fileExists(atPath: standard.path) ?
-+            games.appendingPathComponent("BeamNG.drive-" + String(id.prefix(8)), isDirectory: true) : standard
-+        var installed = false
-+        var moved = false
-+        defer {
-+            try? fm.removeItem(at: stage)
-+            if installed && !moved { try? fm.removeItem(at: target) }
-+        }
-+        let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-+        if values.isSymbolicLink == true { throw Failure(message: "اختر مجلدًا أو ملف ZIP حقيقيًا.") }
-+        if values.isDirectory == true {
-+            _ = try locateExecutable(in: source)
-+            // The picker's security-scoped directory grants access to its contents.
-+            // Reject a directory containing the destination (recursive copy).
-+            let src = source.resolvingSymlinksInPath().standardizedFileURL.path
-+            let dst = stage.resolvingSymlinksInPath().standardizedFileURL.path
-+            guard dst != src && !dst.hasPrefix(src + "/") else {
-+                throw Failure(message: "اختر مجلد اللعبة فقط، وليس مجلد المحاكي بالكامل.")
-+            }
-+            progress(nil)
-+            try fm.copyItem(at: source, to: stage)
-+        } else {
-+            guard source.pathExtension.lowercased() == "zip", ItchArchive.isZip(source) else {
-+                throw Failure(message: "الاستيراد يدعم مجلد اللعبة أو ZIP فقط.")
-+            }
-+            let items = try ItchArchive.entries(source)
-+            let total = items.reduce(UInt64(0)) { sum, item in
-+                let (next, overflow) = sum.addingReportingOverflow(item.size)
-+                return overflow ? UInt64.max : next
-+            }
-+            if let cap = try? games.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-+               let available = cap.volumeAvailableCapacityForImportantUsage,
-+               available > 0, total > UInt64(available) {
-+                throw Failure(message: "مساحة التخزين غير كافية لفك ضغط اللعبة.")
-+            }
-+            var previous = -1.0
-+            try ItchArchive.unpack(source, to: stage) { done, total in
-+                guard total > 0 else { return }
-+                let fraction = min(1, Double(done) / Double(total))
-+                if fraction - previous >= 0.01 || fraction == 1 {
-+                    previous = fraction; progress(fraction)
-+                }
-+            }
-+        }
-+        let program = try locateExecutable(in: stage)
-+        // Validate PE structure and ensure Madeira can actually reach it.
-+        let inspected = try LibraryModel.inspect(program)
-+        guard inspected.bits == 64 else { throw Failure(message: "اختر نسخة BeamNG لنظام Windows x64.") }
-+        let rel = String(program.path.dropFirst(stage.path.count + 1))
-+        try fm.moveItem(at: stage, to: target)
-+        installed = true
-+        let final = target.appendingPathComponent(rel)
-+        guard let relative = LibraryModel.relativeToDrive(final) else {
-+            throw Failure(message: "تعذر تسجيل موقع اللعبة في محرك التشغيل.")
-+        }
-+        try prepareFolders()
-+        moved = true
-+        progress(1)
-+        return relative
-+    }
-+
-+    /// Dedicated game user folder. Mod ZIPs stay compressed, as required by
-+    /// BeamNG's Mod Manager. No copying files into the base game's content folder.
-+    struct Mod: Identifiable {
-+        let name: String
-+        let enabled: Bool
-+        let bytes: Int64
-+        let kind: String
-+        var id: String { (enabled ? "on:" : "off:") + name }
-+        var url: URL { (enabled ? MixPlusBeam.mods : MixPlusBeam.disabled).appendingPathComponent(name) }
-+        var title: String { URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent }
-+    }
-+
-+    static func category(_ entries: [ItchArchive.Entry]) throws -> String {
-+        let roots = Set(entries.map { String($0.name.split(separator: "/").first ?? "").lowercased() })
-+        // A normal mod has top-level vehicles, levels, art, lua, or other content;
-+        // ZIPs wrapping the mod in a parent folder won't load as-is.
-+        let cars = roots.contains("vehicles"), maps = roots.contains("levels")
-+        let allowed: Set<String> = ["vehicles", "levels", "art", "lua", "scripts", "ui", "unpacked", "mod_info", "settings", "sounds", "shaders", "locales"]
-+        guard !roots.isDisjoint(with: allowed) else {
-+            throw Failure(message: "هذا ZIP لا يبدو مود BeamNG صالحًا؛ يجب أن تكون مجلدات المود داخل ZIP مباشرة.")
-+        }
-+        if cars && maps { return "سيارات ومابات" }
-+        if cars { return "سيارات" }
-+        if maps { return "مابات" }
-+        return "إضافات"
-+    }
-+
-+    static func importMod(_ source: URL) throws {
-+        let scope = source.startAccessingSecurityScopedResource()
-+        defer { if scope { source.stopAccessingSecurityScopedResource() } }
-+        try prepareFolders()
-+        guard source.pathExtension.lowercased() == "zip", ItchArchive.isZip(source) else {
-+            throw Failure(message: "اختر مودًا مضغوطًا بصيغة ZIP.")
-+        }
-+        let archive = try ItchArchive.entries(source)
-+        _ = try category(archive)
-+        // Refuse Windows programs inside this data-only import. Lua mods still
-+        // execute in the game's own mod system: only import trusted sources.
-+        let blocked: Set<String> = ["exe", "dll", "msi", "bat", "cmd", "ps1", "com", "scr"]
-+        guard !archive.contains(where: { !$0.directory && blocked.contains(URL(fileURLWithPath: $0.name).pathExtension.lowercased()) }) else {
-+            throw Failure(message: "المود يحتوي على ملفات تنفيذية غير مسموح بها.")
-+        }
-+        let name = source.lastPathComponent
-+        guard !name.contains("\\"), !name.contains(":"), name.count <= 200 else {
-+            throw Failure(message: "اسم ملف المود غير صالح.")
-+        }
-+        let fm = FileManager.default
-+        let existing = try listMods()
-+        guard !existing.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
-+            throw Failure(message: "يوجد مود بهذا الاسم. احذفه أولًا إذا أردت تثبيت نسخة جديدة.")
-+        }
-+        let temporary = mods.appendingPathComponent("." + UUID().uuidString + ".importing")
-+        defer { try? fm.removeItem(at: temporary) }
-+        try fm.copyItem(at: source, to: temporary)
-+        try fm.moveItem(at: temporary, to: mods.appendingPathComponent(name))
-+    }
-+
-+    static func listMods() throws -> [Mod] {
-+        try prepareFolders()
-+        let fm = FileManager.default
-+        var result: [Mod] = []
-+        for (dir, enabled) in [(mods, true), (disabled, false)] {
-+            for url in try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
-+                guard url.pathExtension.lowercased() == "zip",
-+                      let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
-+                      info.isRegularFile == true, info.isSymbolicLink != true else { continue }
-+                let type = (try? category(ItchArchive.entries(url))) ?? "غير متحقق"
-+                result.append(Mod(name: url.lastPathComponent, enabled: enabled, bytes: Int64(info.fileSize ?? 0), kind: type))
-+            }
-+        }
-+        return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-+    }
-+
-+    static func toggle(_ mod: Mod) throws {
-+        try prepareFolders()
-+        let destination = (mod.enabled ? disabled : mods).appendingPathComponent(mod.name)
-+        guard !FileManager.default.fileExists(atPath: destination.path) else { throw Failure(message: "يوجد ملف بهذا الاسم في الوجهة.") }
-+        try FileManager.default.moveItem(at: mod.url, to: destination)
-+    }
-+    static func delete(_ mod: Mod) throws { try FileManager.default.removeItem(at: mod.url) }
-+}
-+
-+/// Arabic driving screen, rather than a replacement for the Windows runtime.
-+/// The normal Madeira library/settings remain available in the next tabs.
-+struct MixPlusBeamHome: View {
-+    let play: (LibraryEntry) -> Void
-+    let enableJIT: () -> Void
-+    @ObservedObject private var model = LibraryModel.shared
-+    @ObservedObject private var jit = LibraryJITState.shared
-+    @AppStorage("mixplus.beam.entry") private var selectedID = ""
-+    @AppStorage("mixplus.beam.fps") private var fps = 3
-+    @AppStorage("mixplus.beam.opacity") private var opacity = 0.78
-+    @AppStorage("mixplus.beam.size") private var controlSize = 1.0
-+    @State private var showImporter = false
-+    @State private var importingMods = false
-+    @State private var busy = false
-+    @State private var progress: Double?
-+    @State private var status = ""
-+    @State private var problem: String?
-+    @State private var mods: [MixPlusBeam.Mod] = []
-+    @State private var pendingDelete: MixPlusBeam.Mod?
-+    @State private var page = 0
-+    private let accent = Color(red: 0.24, green: 0.65, blue: 1)
-+    private let base = Color(red: 0.055, green: 0.083, blue: 0.13)
-+
-+    private var entry: LibraryEntry? {
-+        model.entries.first { $0.id.uuidString == selectedID && MixPlusBeam.isGame($0) }
-+        ?? model.entries.last(where: MixPlusBeam.isGame)
-+    }
-+    private var ready: Bool { entry.map { (try? LibraryModel.executable($0.relativePath)) != nil } ?? false }
-+    private var maxRate: Int { UIScreen.main.maximumFramesPerSecond }
-+
-+    var body: some View {
-+        GeometryReader { geometry in
-+            ScrollView {
-+                VStack(alignment: .leading, spacing: 20) {
-+                    HStack {
-+                        VStack(alignment: .leading, spacing: 4) {
-+                            Text("MixPlus Drive").font(.system(size: 27, weight: .black, design: .rounded))
-+                            Text("محاكي ألعاب الكمبيوتر • Madeira").font(.caption).foregroundStyle(.secondary)
-+                        }
-+                        Spacer()
-+                        Button { enableJIT() } label: {
-+                            Label(jit.enabled ? "JIT مفعّل" : "تفعيل JIT", systemImage: jit.enabled ? "bolt.fill" : "bolt")
-+                                .font(.subheadline.weight(.semibold)).padding(10)
-+                                .background(accent.opacity(0.16), in: Capsule())
-+                        }.disabled(jit.enabled || busy)
-+                    }
-+                    Picker("الأقسام", selection: $page) {
-+                        Text("اللعبة").tag(0)
-+                        Text("المودات").tag(1)
-+                        Text("التحكم").tag(2)
-+                    }.pickerStyle(.segmented)
-+                    if page == 0 {
-+                        if geometry.size.width >= 730 {
-+                            HStack(alignment: .top, spacing: 18) {
-+                                hero.frame(maxWidth: .infinity)
-+                                performance.frame(width: min(320, geometry.size.width * 0.36))
-+                            }
-+                        } else { hero; performance }
-+                    } else if page == 1 { modSection }
-+                    else { controlsSection }
-+                    if busy {
-+                        VStack(alignment: .leading, spacing: 8) {
-+                            Text(status).font(.callout)
-+                            if let progress { ProgressView(value: progress).tint(accent) }
-+                            else { ProgressView().tint(accent) }
-+                        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-+                         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
-+                    }
-+                    if !busy && !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
-+                    Text("المحرك: Madeira • GPL-3.0-or-later • محاكي تجريبي").font(.caption2).foregroundStyle(.secondary)
-+                }.padding(22).frame(maxWidth: 1100).frame(maxWidth: .infinity)
-+            }
-+            .background(base.ignoresSafeArea())
-+        }
-+        .environment(\.layoutDirection, .rightToLeft)
-+        .preferredColorScheme(.dark)
-+        .tint(accent)
-+        .fileImporter(isPresented: $showImporter, allowedContentTypes: importingMods ? [.zip] : [.folder, .zip], allowsMultipleSelection: importingMods) { result in
-+            switch result {
-+            case .success(let urls):
-+                if importingMods { addMods(urls) }
-+                else if let url = urls.first { addGame(url) }
-+            case .failure(let error): problem = error.localizedDescription
-+            }
-+        }
-+        .alert("تنبيه", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
-+            Button("حسنًا", role: .cancel) { problem = nil }
-+        } message: { Text(problem ?? "") }
-+        .confirmationDialog("حذف المود نهائيًا؟", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }), titleVisibility: .visible) {
-+            Button("حذف", role: .destructive) { if let mod = pendingDelete { change(mod, remove: true) }; pendingDelete = nil }
-+            Button("إلغاء", role: .cancel) { pendingDelete = nil }
-+        } message: { Text(pendingDelete?.name ?? "") }
-+        .onAppear {
-+            if fps == 3 && !ProMotionIntent.has30Cap { fps = 1 }
-+            if fps == 0 && maxRate < 120 { fps = 1 }
-+            refreshMods()
-+        }
-+    }
-+
-+    private var hero: some View {
-+        VStack(alignment: .leading, spacing: 18) {
-+            HStack {
-+                Image(systemName: "car.side.fill").font(.system(size: 65, weight: .light)).foregroundStyle(accent)
-+                Spacer()
-+                Image(systemName: ready ? "checkmark.shield.fill" : "externaldrive.badge.plus")
-+                    .font(.title2).foregroundStyle(ready ? Color.green : Color.orange)
-+            }
-+            VStack(alignment: .leading, spacing: 5) {
-+                Text("BEAMNG.DRIVE").font(.system(size: 32, weight: .heavy, design: .default))
-+                    .minimumScaleFactor(0.65).lineLimit(1).environment(\.layoutDirection, .leftToRight)
-+                Text(ready ? "ملفات اللعبة موجودة" : "لم يتم استيراد ملفات اللعبة").foregroundStyle(.secondary)
-+            }
-+            Button { startGame() } label: {
-+                Label("تشغيل اللعبة", systemImage: "play.fill")
-+                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 15)
-+                    .foregroundStyle(.black).background(accent, in: RoundedRectangle(cornerRadius: 12))
-+            }.buttonStyle(.plain).disabled(!ready || busy).opacity(ready && !busy ? 1 : 0.45)
-+            Button { importingMods = false; showImporter = true } label: {
-+                Label(ready ? "استيراد نسخة أخرى" : "استيراد ملفات اللعبة", systemImage: "folder.badge.plus")
-+                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 13)
-+                    .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
-+            }.buttonStyle(.plain).disabled(busy)
-+            Text("اختر مجلد اللعبة الكامل أو ZIP لنسخة Windows x64 التي تملكها. لا تُرفق اللعبة داخل التطبيق.")
-+                .font(.footnote).foregroundStyle(.secondary)
-+        }
-+        .padding(25)
-+        .background(LinearGradient(colors: [Color(red: 0.13, green: 0.23, blue: 0.37), base, Color(red: 0.23, green: 0.13, blue: 0.08)], startPoint: .topLeading, endPoint: .bottomTrailing),
-+                    in: RoundedRectangle(cornerRadius: 24))
-+        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(.white.opacity(0.12)))
-+    }
-+
-+    private var performance: some View {
-+        VStack(alignment: .leading, spacing: 12) {
-+            Label("الأداء", systemImage: "gauge.with.dots.needle.67percent").font(.headline)
-+            fpsCard(3, label: "30 FPS", subtitle: "توفير البطارية", symbol: "battery.50percent", available: ProMotionIntent.has30Cap)
-+            fpsCard(1, label: "60 FPS", subtitle: "الأداء المتوازن", symbol: "speedometer", available: true)
-+            fpsCard(0, label: maxRate >= 120 ? "120 FPS" : "أقصى تحديث", subtitle: "حسب شاشة الجهاز", symbol: "bolt.fill", available: maxRate >= 120)
-+            Text("هذه حدود مستهدفة وليست ضمانًا لمعدل الإطارات الفعلي.").font(.caption).foregroundStyle(.secondary)
-+        }.padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
-+    }
-+
-+    private func fpsCard(_ mode: Int, label: String, subtitle: String, symbol: String, available: Bool) -> some View {
-+        Button { fps = mode } label: {
-+            HStack(spacing: 12) {
-+                Image(systemName: symbol).font(.title2).foregroundStyle(accent)
-+                VStack(alignment: .leading, spacing: 2) {
-+                    Text(label).font(.system(size: 23, weight: .bold, design: .rounded))
-+                    Text(available ? subtitle : "غير مدعوم على هذا الجهاز").font(.caption).foregroundStyle(.secondary)
-+                }
-+                Spacer()
-+                if fps == mode { Image(systemName: "checkmark.circle.fill").foregroundStyle(accent) }
-+            }.padding(14).background(fps == mode ? accent.opacity(0.16) : .white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
-+        }.buttonStyle(.plain).disabled(!available || busy).opacity(available ? 1 : 0.45)
-+    }
-+
-+    private var modSection: some View {
-+        VStack(alignment: .leading, spacing: 13) {
-+            HStack {
-+                Text("المودات").font(.title2.bold())
-+                Spacer()
-+                Button { importingMods = true; showImporter = true } label: { Label("تركيب مود", systemImage: "plus.circle.fill").font(.headline) }.disabled(busy)
-+            }
-+            Text("استورد ZIP من الملفات. المود يبقى مضغوطًا في مجلد mods الفعلي للعبة. استخدم مودات موثوقة ومتوافقة مع إصدارك.").font(.footnote).foregroundStyle(.secondary)
-+            if mods.isEmpty {
-+                ContentUnavailableView("لا توجد مودات", systemImage: "shippingbox", description: Text("اضغط تركيب مود واختر ملفًا مضغوطًا."))
-+            }
-+            ForEach(mods) { mod in
-+                HStack(spacing: 12) {
-+                    Image(systemName: mod.kind.contains("سيارات") ? "car.fill" : mod.kind.contains("مابات") ? "map.fill" : "shippingbox.fill")
-+                        .font(.title2).foregroundStyle(accent).frame(width: 40)
-+                    VStack(alignment: .leading, spacing: 4) {
-+                        Text(mod.title).font(.headline).lineLimit(2)
-+                        Text(mod.kind + " • " + ByteCountFormatter.string(fromByteCount: mod.bytes, countStyle: .file))
-+                            .font(.caption).foregroundStyle(.secondary)
-+                    }
-+                    Spacer()
-+                    Toggle(mod.enabled ? "تشغيل" : "إيقاف", isOn: Binding(get: { mod.enabled }, set: { _ in change(mod, remove: false) }))
-+                        .labelsHidden().disabled(busy).accessibilityLabel(mod.enabled ? "تعطيل المود" : "تفعيل المود")
-+                    Button(role: .destructive) { pendingDelete = mod } label: { Image(systemName: "trash") }.disabled(busy)
-+                }.padding(15).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
-+            }
-+            Button { refreshMods() } label: { Label("تحديث المودات", systemImage: "arrow.clockwise") }.disabled(busy)
-+        }
-+    }
-+
-+    private var controlsSection: some View {
-+        VStack(alignment: .leading, spacing: 15) {
-+            Text("أزرار القيادة باللمس").font(.title2.bold())
-+            Text("يتم إرسال المفاتيح إلى اللعبة نفسها عبر Madeira. اختر تحرير التحكم داخل الجلسة لتحريك الأزرار وتغيير وظائفها.")
-+                .font(.footnote).foregroundStyle(.secondary)
-+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 10) {
-+                ForEach(MixPlusDrivingControls.buttons, id: \.vk) { item in
-+                    VStack(spacing: 6) {
-+                        Image(systemName: item.symbol).font(.title2)
-+                        Text(item.label).font(.caption.weight(.semibold))
-+                    }.frame(maxWidth: .infinity, minHeight: 62)
-+                     .background(accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 13))
-+                }
-+            }
-+            LabeledContent("شفافية الأزرار") { Slider(value: $opacity, in: 0.15...1).frame(maxWidth: 260) }
-+            LabeledContent("حجم الأزرار") { Slider(value: $controlSize, in: 0.5...1.5).frame(maxWidth: 260) }
-+            Button { resetControls() } label: { Label("إعادة توزيع أزرار القيادة", systemImage: "arrow.counterclockwise") }.disabled(busy)
-+        }.padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
-+    }
-+
-+    private func startGame() {
-+        guard var entry, ready, !busy else { return }
-+        do { try MixPlusBeam.prepareFolders() }
-+        catch { problem = error.localizedDescription; return }
-+        // The per-game profile is passed to the normal JIT/Wine/FEX renderer.
-+        let alreadyConfigured = entry.arguments == MixPlusBeam.userArgument
-+        entry.arguments = MixPlusBeam.userArgument
-+        entry.touchControls = true
-+        if entry.controls?.isEmpty != false || !alreadyConfigured {
-+            entry.controls = MixPlusDrivingControls.layout(for: ControlPresetsModel.currentScreen())
-+            entry.controlLayout = MixPlusDrivingControls.id
-+            entry.zones = []
-+        }
-+        entry.controlOpacity = opacity
-+        entry.controlSize = controlSize
-+        entry.fpsMode = fps == 3 && !ProMotionIntent.has30Cap ? 1 : fps
-+        entry.performance = true
-+        model.save(entry)
-+        play(entry)
-+    }
-+
-+    private func resetControls() {
-+        guard var entry else { status = "سيتم استخدام أزرار القيادة عند استيراد اللعبة."; return }
-+        entry.controls = MixPlusDrivingControls.layout(for: ControlPresetsModel.currentScreen())
-+        entry.controlLayout = MixPlusDrivingControls.id
-+        entry.zones = []
-+        entry.touchControls = true
-+        model.save(entry)
-+        status = "تمت إعادة توزيع الأزرار."
-+    }
-+
-+    private func addGame(_ url: URL) {
-+        busy = true; status = "جاري استيراد اللعبة…"; progress = nil
-+        Task { @MainActor in
-+            defer { busy = false; progress = nil }
-+            do {
-+                let relative = try await Task.detached(priority: .userInitiated) {
-+                    try MixPlusBeam.importGame(url) { fraction in
-+                        DispatchQueue.main.async { progress = fraction }
-+                    }
-+                }.value
-+                let file = LibraryModel.drive.appendingPathComponent(relative)
-+                var newEntry = try LibraryModel.inspect(file)
-+                newEntry.title = "BeamNG.drive"
-+                newEntry.arguments = MixPlusBeam.userArgument
-+                newEntry.touchControls = true
-+                newEntry.controls = MixPlusDrivingControls.layout(for: ControlPresetsModel.currentScreen())
-+                newEntry.controlLayout = MixPlusDrivingControls.id
-+                newEntry.zones = []
-+                newEntry.fpsMode = fps
-+                newEntry.controlOpacity = opacity
-+                newEntry.controlSize = controlSize
-+                newEntry.performance = true
-+                model.save(newEntry)
-+                guard model.entries.contains(where: { $0.id == newEntry.id }) else { throw MixPlusBeam.Failure(message: "استوردت الملفات، لكن تعذر تسجيلها في المكتبة.") }
-+                selectedID = newEntry.id.uuidString
-+                status = "تم استيراد ملفات اللعبة. فعّل JIT ثم اضغط تشغيل."
-+            } catch { problem = error.localizedDescription; status = "" }
-+        }
-+    }
-+
-+    private func addMods(_ urls: [URL]) {
-+        guard !urls.isEmpty else { return }
-+        busy = true; progress = nil; status = "جاري تركيب المودات…"
-+        Task { @MainActor in
-+            defer { busy = false; progress = nil }
-+            let results = await Task.detached(priority: .userInitiated) {
-+                var success = 0; var errors: [String] = []
-+                for url in urls {
-+                    do { try MixPlusBeam.importMod(url); success += 1 }
-+                    catch { errors.append(url.lastPathComponent + ": " + error.localizedDescription) }
-+                }
-+                let records = (try? MixPlusBeam.listMods()) ?? []
-+                return (success, errors, records)
-+            }.value
-+            mods = results.2
-+            status = "تم تركيب \(results.0) مود."
-+            if !results.1.isEmpty { problem = results.1.joined(separator: "\n") }
-+        }
-+    }
-+
-+    private func refreshMods() {
-+        guard !busy else { return }
-+        busy = true; progress = nil; status = "جاري قراءة المودات…"
-+        Task { @MainActor in
-+            defer { busy = false; progress = nil }
-+            do { mods = try await Task.detached(priority: .utility) { try MixPlusBeam.listMods() }.value; status = "" }
-+            catch { problem = error.localizedDescription; status = "" }
-+        }
-+    }
-+
-+    private func change(_ mod: MixPlusBeam.Mod, remove: Bool) {
-+        guard !busy else { return }
-+        busy = true; progress = nil; status = "جاري تحديث المود…"
-+        Task { @MainActor in
-+            defer { busy = false; progress = nil }
-+            do {
-+                mods = try await Task.detached(priority: .utility) {
-+                    if remove { try MixPlusBeam.delete(mod) } else { try MixPlusBeam.toggle(mod) }
-+                    return try MixPlusBeam.listMods()
-+                }.value
-+                status = remove ? "تم حذف المود." : (mod.enabled ? "تم تعطيل المود." : "تم تفعيل المود.")
-+            } catch { problem = error.localizedDescription; status = "" }
-+        }
-+    }
-+}
+diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
+index cf86a5a..2b3998a 100644
+--- a/app/Madeira.xcodeproj/project.pbxproj
++++ b/app/Madeira.xcodeproj/project.pbxproj
+@@ -99,6 +99,7 @@
+ 		A1000519 /* SwiftSteam/Helpers/SteamLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000519 /* SteamLog.swift */; };
+ 		A1000001 /* MadeiraApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000001 /* MadeiraApp.swift */; };
+ 		A1000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000002 /* ContentView.swift */; };
++		F1234567890ABCDEFABC0001 /* MixPlusBeam.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1234567890ABCDEFABC0002 /* MixPlusBeam.swift */; };
+ 		A1000003 /* LogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000003 /* LogStore.swift */; };
+ 		A1000077 /* MadeiraConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000077 /* MadeiraConfig.swift */; };
+ 		A1000004 /* JITAllocator.c in Sources */ = {isa = PBXBuildFile; fileRef = A2000004 /* JITAllocator.c */; };
+@@ -382,6 +383,7 @@
+ 		A2000519 /* SteamLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SwiftSteam/Helpers/SteamLog.swift"; sourceTree = "<group>"; };
+ 		A2000001 /* MadeiraApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MadeiraApp.swift; sourceTree = "<group>"; };
+ 		A2000002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
++		F1234567890ABCDEFABC0002 /* MixPlusBeam.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MixPlusBeam.swift; sourceTree = "<group>"; };
+ 		A2000003 /* LogStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogStore.swift; sourceTree = "<group>"; };
+ 		A2000077 /* MadeiraConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MadeiraConfig.swift; sourceTree = "<group>"; };
+ 		A2000004 /* JITAllocator.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = JITAllocator.c; sourceTree = "<group>"; };
+@@ -719,6 +721,7 @@
+ 				A2000260 /* PadKeyboardMouse.swift */,
+ 				A2000F51 /* PadAssist.swift */,
+ 				A2000002 /* ContentView.swift */,
++				F1234567890ABCDEFABC0002 /* MixPlusBeam.swift */,
+ 				A2000003 /* LogStore.swift */,
+ 				A2000077 /* MadeiraConfig.swift */,
+ 				A2000200 /* LogPattern.swift */,
+@@ -974,6 +977,7 @@
+ 			knownRegions = (
+ 				en,
+ 				Base,
++				ar,
+ 				de,
+ 				es,
+ 				ko,
+@@ -1184,6 +1188,7 @@
+ 				A1000260 /* PadKeyboardMouse.swift in Sources */,
+ 				A1000F51 /* PadAssist.swift in Sources */,
+ 				A1000002 /* ContentView.swift in Sources */,
++				F1234567890ABCDEFABC0001 /* MixPlusBeam.swift in Sources */,
+ 				A1000003 /* LogStore.swift in Sources */,
+ 				A1000077 /* MadeiraConfig.swift in Sources */,
+ 				A1000200 /* LogPattern.swift in Sources */,
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 0c85315..3464af1 100644
 --- a/app/Madeira/ContentView.swift
 +++ b/app/Madeira/ContentView.swift
-@@ -4106,6 +4106,9 @@
+@@ -4106,6 +4106,9 @@ struct TouchControl: Codable, Identifiable, Equatable {
      var padBinding: String?
      /// Locked in place: the editor selects it but will not move or resize it.
      var locked: Bool?
@@ -550,7 +56,7 @@ diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
  }
  
  final class TouchControlsModel: ObservableObject {
-@@ -4685,9 +4688,18 @@
+@@ -4685,9 +4688,18 @@ struct TouchControlButton: View {
              } else {
                  // The label is the glass's content (see glassFace), so it is drawn
                  // on top of the glass rather than blurred underneath it.
@@ -572,7 +78,7 @@ diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
                      .foregroundStyle(.white.opacity(isDown ? 1.0 : 0.85))
                      .frame(width: size.width, height: size.height)
                      .glassFace(GlassShape(circle: true, solid: solid))
-@@ -5079,7 +5091,13 @@
+@@ -5079,7 +5091,13 @@ struct MappingPanel: View {
          let on = control.action == action
          return Button {
              UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -587,10 +93,91 @@ diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
          } label: {
              Text(label)
                  .font(.system(size: 12, weight: .medium))
+diff --git a/app/Madeira/FPSOverlay.swift b/app/Madeira/FPSOverlay.swift
+index 69481f4..ea750bc 100644
+--- a/app/Madeira/FPSOverlay.swift
++++ b/app/Madeira/FPSOverlay.swift
+@@ -203,11 +203,12 @@ final class ThermalPacing {
+     private var observer: NSObjectProtocol?
+     private var restoreMode: Int32?
+     private var ourMode: Int32 = -1
++    private var manualOverride = false
+ 
+     /// From a session's start, after its pacing is applied.
+-    func begin() {
++    func begin(forceEnabled: Bool = false) {
+         end()
+-        guard Self.enabled else { return }
++        guard Self.enabled || forceEnabled else { return }
+         observer = NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
+                                                           object: nil, queue: .main) { [weak self] _ in self?.evaluate() }
+         LogStore.shared.log("[thermal-cap] on: 40 FPS while the device is serious or critical (env.MADEIRA_THERMAL_CAP)")
+@@ -217,13 +218,14 @@ final class ThermalPacing {
+     /// From a session's end.
+     func end() {
+         if let o = observer { NotificationCenter.default.removeObserver(o) }
+-        observer = nil; restoreMode = nil; ourMode = -1
++        observer = nil; restoreMode = nil; ourMode = -1; manualOverride = false
+     }
+ 
+     /// The session's cap was changed by hand: leave it alone from now on.
+-    func userChose() { restoreMode = nil; ourMode = -1 }
++    func userChose() { restoreMode = nil; ourMode = -1; manualOverride = true }
+ 
+     private func evaluate() {
++        guard !manualOverride else { return }
+         let state = ProcessInfo.processInfo.thermalState
+         let current = madeira_get_vsync_locked()
+         if let restore = restoreMode {
+diff --git a/app/Madeira/GameRecommendations.swift b/app/Madeira/GameRecommendations.swift
+index cd82989..61866fc 100644
+--- a/app/Madeira/GameRecommendations.swift
++++ b/app/Madeira/GameRecommendations.swift
+@@ -1431,7 +1431,7 @@ extension GameRecommendations {
+         SteamTitle(appIDs: [239140], folders: ["dying light"],
+                    programs: ["dyinglightgame.exe"], steamPrograms: [], list: dyingLight),
+         SteamTitle(appIDs: [284160], folders: ["beamng.drive"],
+-                   programs: ["beamng.drive.exe"], steamPrograms: [], list: beamngDrive),
++                   programs: ["beamng.drive.exe", "beamng.drive.x64.exe"], steamPrograms: [], list: beamngDrive),
+         SteamTitle(appIDs: [3470630], folders: ["monster_hunter_stories_3_twisted_reflection_trial"],
+                    programs: ["monster_hunter_stories_3_twisted_reflection_trial.exe"], steamPrograms: [], list: monsterHunterStories3Trial),
+         SteamTitle(appIDs: [787480], folders: ["phoenix wright ace attorney trilogy"],
+diff --git a/app/Madeira/Info.plist b/app/Madeira/Info.plist
+index 15c078a..0585571 100644
+--- a/app/Madeira/Info.plist
++++ b/app/Madeira/Info.plist
+@@ -16,7 +16,7 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>en</string>
+ 	<key>CFBundleDisplayName</key>
+-	<string>Madeira</string>
++	<string>MixPlus Drive</string>
+ 	<key>CFBundleDocumentTypes</key>
+ 	<array>
+ 		<dict>
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 651c0d2..06adfb0 100644
 --- a/app/Madeira/Library.swift
 +++ b/app/Madeira/Library.swift
-@@ -3324,7 +3324,7 @@
+@@ -220,6 +220,8 @@ struct LibraryEntry: Codable, Identifiable {
+     }
+     var liveLogs = false
+     var performance = false
++    /// Opt-in thermal pacing for MixPlus automatic mode; optional for older libraries.
++    var mixPlusAutoPerformance: Bool?
+     var touchControls = false
+     var controls: [TouchControl]?
+     /// The named layout (TouchControlPresets.swift) `controls` came from, so the
+@@ -1749,7 +1751,7 @@ final class LibraryModel: ObservableObject {
+         GamepadInput.shared.setPadAssist(padAssist)
+         MetalHostView.shared.isHidden = false
+         ProMotionIntent.apply(mode: entry.effectiveFPSMode)
+-        ThermalPacing.shared.begin()
++        ThermalPacing.shared.begin(forceEnabled: entry.mixPlusAutoPerformance == true)
+         if remember { var played = entry; played.lastPlayed = Date(); save(played) }
+         launchDismissLogged = false
+         DockStartScreen.shared.begin(dock, at: launchStarted)
+@@ -3324,7 +3326,7 @@ struct LibraryView: View {
      @State private var focused: UUID?
      @ObservedObject private var controller = LibraryController.shared
      @ObservedObject private var input = InputSettings.shared
@@ -599,7 +186,7 @@ diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
      // The interface the next start uses (FrontendChoice).
      @State private var developerUI = !FrontendChoice.preferNew
      @State private var restartNotice = false
-@@ -3381,20 +3381,27 @@
+@@ -3381,20 +3383,27 @@ struct LibraryView: View {
          // glass selection slides between the tabs and follows a drag. Icons only; the
          // names stay for VoiceOver.
          TabView(selection: Binding(get: { tab }, set: { switchTab(to: $0) })) {
@@ -632,7 +219,7 @@ diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
          // Each tab is hosted by the tab bar controller, so a toolbar set inside a tab
          // would not reach the navigation bar: the library's lives here.
          // The title is a large leading toolbar item, level with the library's
-@@ -3403,8 +3410,8 @@
+@@ -3403,8 +3412,8 @@ struct LibraryView: View {
          // which iOS 26 draws as a Liquid Glass morph between the two.
          .navigationTitle("")
          .toolbar {
@@ -643,7 +230,7 @@ diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
          }
          // On the tab view, not inside one tab's page: an alert attached to the Library
          // page cannot present while Settings is showing, so an error raised there (its
-@@ -3435,7 +3442,7 @@
+@@ -3435,7 +3444,7 @@ struct LibraryView: View {
          .onAppear { GlassSkin.shared.start() }
          .onDisappear { GlassSkin.shared.stop() }
          .onReceive(controller.commands) { command in
@@ -652,124 +239,8 @@ diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
          }
      }
      @ToolbarContentBuilder private var libraryToolbar: some ToolbarContent {
-diff --git a/app/Madeira/TouchControlPresets.swift b/app/Madeira/TouchControlPresets.swift
---- a/app/Madeira/TouchControlPresets.swift
-+++ b/app/Madeira/TouchControlPresets.swift
-@@ -229,12 +229,90 @@
-     }
- }
- 
-+
-+/// BeamNG's default Windows keyboard bindings. The host sends the actual VK
-+/// key-down / key-up through the pre-existing TouchControlButton input path.
-+/// Only display titles/symbols are customized, not the input engine.
-+enum MixPlusDrivingControls {
-+    static let id = "builtin.mixplus.beam"
-+    static let name = "قيادة BeamNG باللمس"
-+
-+    struct DrivingButton {
-+        let vk: Int32
-+        let label: String
-+        let symbol: String
-+    }
-+
-+    static let buttons: [DrivingButton] = [
-+        .init(vk: 0x25, label: "يسار", symbol: "chevron.left"),
-+        .init(vk: 0x27, label: "يمين", symbol: "chevron.right"),
-+        .init(vk: 0x26, label: "بنزين", symbol: "arrow.up"),
-+        .init(vk: 0x28, label: "فرامل", symbol: "arrow.down"),
-+        .init(vk: 0x20, label: "هاند بريك", symbol: "hand.raised.fill"),
-+        .init(vk: 0x48, label: "بوري", symbol: "speaker.wave.2.fill"),
-+        .init(vk: 0x4E, label: "أنوار", symbol: "light.max"),
-+        .init(vk: 0x43, label: "كاميرا", symbol: "camera.fill"),
-+        .init(vk: 0x58, label: "قير +", symbol: "plus"),
-+        .init(vk: 0x5A, label: "قير −", symbol: "minus"),
-+        .init(vk: 0x52, label: "إصلاح", symbol: "arrow.counterclockwise"),
-+        .init(vk: 0x51, label: "نوع القير", symbol: "gearshape"),
-+        .init(vk: 0x1B, label: "القائمة", symbol: "pause.fill"),
-+        .init(vk: 0x0D, label: "اختيار", symbol: "checkmark")
-+    ]
-+
-+    static func layout(for screen: ControlPresetScreen) -> [TouchControl] {
-+        let s = screen.landscape
-+        let w = s.width, h = s.height
-+        guard w > 0, h > 0 else { return [] }
-+        let k = min(max(h / 400, 0.8), 1.30)
-+        let (l, r, t, b) = ControlPresetLayout.margins(s)
-+        let big = 1.07 * k, small = 0.67 * k
-+        let bigD = 64 * big, smallD = 64 * small
-+        let gap = 9 * k
-+        var result: [TouchControl] = []
-+        func add(_ code: Int32, _ x: Double, _ y: Double, _ scale: Double) {
-+            guard let descriptor = buttons.first(where: { $0.vk == code }) else { return }
-+            var button = TouchControl()
-+            button.action = .key(code)
-+            button.displayLabel = descriptor.label
-+            button.displaySymbol = descriptor.symbol
-+            button.nx = x / w; button.ny = y / h; button.scale = scale
-+            result.append(button)
-+        }
-+        let left = l + bigD / 2 + gap
-+        let right = w - r - bigD / 2 - gap
-+        let bottom = h - b - bigD / 2 - gap
-+        add(0x25, left, bottom, big)
-+        add(0x27, left + bigD + gap, bottom, big)
-+        add(0x26, right, bottom, big)
-+        add(0x28, right - bigD - gap, bottom, big)
-+        add(0x20, right, bottom - bigD - gap, big)
-+        // Two edge clusters leave the central runtime menu and road visible.
-+        let top = t + smallD / 2 + gap
-+        let x0 = l + smallD / 2 + gap
-+        let x1 = w - r - smallD / 2 - gap
-+        let step = smallD + gap
-+        add(0x48, x0, top, small)
-+        add(0x4E, x0 + step, top, small)
-+        add(0x43, x0 + 2 * step, top, small)
-+        add(0x52, x0, top + step, small)
-+        add(0x1B, x1, top, small)
-+        add(0x0D, x1 - step, top, small)
-+        add(0x51, x1 - 2 * step, top, small)
-+        add(0x58, x1, top + step, small)
-+        add(0x5A, x1 - step, top + step, small)
-+        return result
-+    }
-+}
-+
- /// The layout list: built-ins (read-only, in code), then the user's own
- /// (persisted). Pure value type; `ControlPresetsModel` owns the file.
- struct ControlPresetStore: Equatable {
-     static let builtIns: [ControlPreset] = [
-         ControlPreset(id: ControlPresetLayout.xboxID, name: ControlPresetLayout.xboxName,
-                       controls: ControlPresetLayout.xbox(for: .referencePhone)),
-+        ControlPreset(id: MixPlusDrivingControls.id, name: MixPlusDrivingControls.name,
-+                      controls: MixPlusDrivingControls.layout(for: .referencePhone)),
-     ]
-     static let maxNameLength = 40
- 
-@@ -336,6 +414,10 @@
-         var controls = p.controls
-         if p.id == ControlPresetLayout.xboxID, let screen {
-             let fitted = ControlPresetLayout.xbox(for: screen)
-+            if !fitted.isEmpty { controls = fitted }
-+        }
-+        if p.id == MixPlusDrivingControls.id, let screen {
-+            let fitted = MixPlusDrivingControls.layout(for: screen)
-             if !fitted.isEmpty { controls = fitted }
-         }
-         return controls.map { c in
-diff --git a/app/Madeira/GameRecommendations.swift b/app/Madeira/GameRecommendations.swift
---- a/app/Madeira/GameRecommendations.swift
-+++ b/app/Madeira/GameRecommendations.swift
-@@ -1431,7 +1431,7 @@
-         SteamTitle(appIDs: [239140], folders: ["dying light"],
-                    programs: ["dyinglightgame.exe"], steamPrograms: [], list: dyingLight),
-         SteamTitle(appIDs: [284160], folders: ["beamng.drive"],
--                   programs: ["beamng.drive.exe"], steamPrograms: [], list: beamngDrive),
-+                   programs: ["beamng.drive.exe", "beamng.drive.x64.exe"], steamPrograms: [], list: beamngDrive),
-         SteamTitle(appIDs: [3470630], folders: ["monster_hunter_stories_3_twisted_reflection_trial"],
-                    programs: ["monster_hunter_stories_3_twisted_reflection_trial.exe"], steamPrograms: [], list: monsterHunterStories3Trial),
-         SteamTitle(appIDs: [787480], folders: ["phoenix wright ace attorney trilogy"],
 diff --git a/app/Madeira/Localizable.xcstrings b/app/Madeira/Localizable.xcstrings
+index 25536ba..e3e3fc6 100644
 --- a/app/Madeira/Localizable.xcstrings
 +++ b/app/Madeira/Localizable.xcstrings
 @@ -1198,6 +1198,12 @@
@@ -1630,13 +1101,10 @@ diff --git a/app/Madeira/Localizable.xcstrings b/app/Madeira/Localizable.xcstrin
          }
        }
      },
-@@ -30157,10 +30553,250 @@
-           "stringUnit": {
-             "state": "translated",
-             "value": "x87 精度"
-+          }
-+        }
-+      }
+@@ -30160,7 +30556,247 @@
+           }
+         }
+       }
 +    },
 +    "Settings": {
 +      "localizations": {
@@ -1874,74 +1342,776 @@ diff --git a/app/Madeira/Localizable.xcstrings b/app/Madeira/Localizable.xcstrin
 +          "stringUnit": {
 +            "state": "translated",
 +            "value": "استيراد"
-           }
-         }
-       }
++          }
++        }
++      }
      }
    },
    "version": "1.0"
 -}
 \ No newline at end of file
 +}
-diff --git a/app/Madeira/Info.plist b/app/Madeira/Info.plist
---- a/app/Madeira/Info.plist
-+++ b/app/Madeira/Info.plist
-@@ -16,7 +16,7 @@
- 	<key>CFBundleDevelopmentRegion</key>
- 	<string>en</string>
- 	<key>CFBundleDisplayName</key>
--	<string>Madeira</string>
-+	<string>MixPlus Drive</string>
- 	<key>CFBundleDocumentTypes</key>
- 	<array>
- 		<dict>
-diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
---- a/app/Madeira.xcodeproj/project.pbxproj
-+++ b/app/Madeira.xcodeproj/project.pbxproj
-@@ -99,6 +99,7 @@
- 		A1000519 /* SwiftSteam/Helpers/SteamLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000519 /* SteamLog.swift */; };
- 		A1000001 /* MadeiraApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000001 /* MadeiraApp.swift */; };
- 		A1000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000002 /* ContentView.swift */; };
-+		F1234567890ABCDEFABC0001 /* MixPlusBeam.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1234567890ABCDEFABC0002 /* MixPlusBeam.swift */; };
- 		A1000003 /* LogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000003 /* LogStore.swift */; };
- 		A1000077 /* MadeiraConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000077 /* MadeiraConfig.swift */; };
- 		A1000004 /* JITAllocator.c in Sources */ = {isa = PBXBuildFile; fileRef = A2000004 /* JITAllocator.c */; };
-@@ -382,6 +383,7 @@
- 		A2000519 /* SteamLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SwiftSteam/Helpers/SteamLog.swift"; sourceTree = "<group>"; };
- 		A2000001 /* MadeiraApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MadeiraApp.swift; sourceTree = "<group>"; };
- 		A2000002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
-+		F1234567890ABCDEFABC0002 /* MixPlusBeam.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MixPlusBeam.swift; sourceTree = "<group>"; };
- 		A2000003 /* LogStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogStore.swift; sourceTree = "<group>"; };
- 		A2000077 /* MadeiraConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MadeiraConfig.swift; sourceTree = "<group>"; };
- 		A2000004 /* JITAllocator.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = JITAllocator.c; sourceTree = "<group>"; };
-@@ -719,6 +721,7 @@
- 				A2000260 /* PadKeyboardMouse.swift */,
- 				A2000F51 /* PadAssist.swift */,
- 				A2000002 /* ContentView.swift */,
-+				F1234567890ABCDEFABC0002 /* MixPlusBeam.swift */,
- 				A2000003 /* LogStore.swift */,
- 				A2000077 /* MadeiraConfig.swift */,
- 				A2000200 /* LogPattern.swift */,
-@@ -974,6 +977,7 @@
- 			knownRegions = (
- 				en,
- 				Base,
-+				ar,
- 				de,
- 				es,
- 				ko,
-@@ -1184,6 +1188,7 @@
- 				A1000260 /* PadKeyboardMouse.swift in Sources */,
- 				A1000F51 /* PadAssist.swift in Sources */,
- 				A1000002 /* ContentView.swift in Sources */,
-+				F1234567890ABCDEFABC0001 /* MixPlusBeam.swift in Sources */,
- 				A1000003 /* LogStore.swift in Sources */,
- 				A1000077 /* MadeiraConfig.swift in Sources */,
- 				A1000200 /* LogPattern.swift in Sources */,
+diff --git a/app/Madeira/MixPlusBeam.swift b/app/Madeira/MixPlusBeam.swift
+new file mode 100644
+index 0000000..b774337
+--- /dev/null
++++ b/app/Madeira/MixPlusBeam.swift
+@@ -0,0 +1,644 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// MixPlus Drive additions to Madeira. Retain upstream license and notices.
++import Foundation
++import SwiftUI
++import UniformTypeIdentifiers
++import UIKit
++import Metal
++import Darwin
++
++/// The existing Madeira runtime executes the Windows program. This layer
++/// imports the user's own game and mods into the actual Wine C: drive.
++enum MixPlusBeam {
++    static let userArgument = "-userpath \"C:\\MixPlusBeam\\User\""
++    static var root: URL { LibraryModel.drive.appendingPathComponent("MixPlusBeam", isDirectory: true) }
++    static var userFolder: URL { root.appendingPathComponent("User", isDirectory: true) }
++    static var mods: URL { userFolder.appendingPathComponent("mods", isDirectory: true) }
++    static var disabled: URL { root.appendingPathComponent("DisabledMods", isDirectory: true) }
++
++    struct Failure: LocalizedError {
++        var message: String
++        var errorDescription: String? { message }
++    }
++
++    static func prepareFolders() throws {
++        for path in [mods, disabled] {
++            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
++        }
++    }
++
++    static func isGame(_ entry: LibraryEntry) -> Bool {
++        let name = URL(fileURLWithPath: entry.relativePath).lastPathComponent.lowercased()
++        return entry.steamAppID == nil && entry.desktop != true &&
++            ["beamng.drive.x64.exe", "beamng.drive.exe"].contains(name)
++    }
++
++    /// Prefer the actual x64 executable rather than the Windows launcher.
++    static func locateExecutable(in folder: URL) throws -> URL {
++        let fm = FileManager.default
++        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey]
++        guard let scan = fm.enumerator(at: folder, includingPropertiesForKeys: keys,
++                                      options: []) else {
++            throw Failure(message: "تعذر قراءة مجلد اللعبة.")
++        }
++        var candidates: [(url: URL, rank: Int, depth: Int)] = []
++        for case let url as URL in scan {
++            let v = try url.resourceValues(forKeys: Set(keys))
++            if v.isSymbolicLink == true {
++                scan.skipDescendants()
++                throw Failure(message: "المجلد يحتوي على روابط رمزية غير مدعومة.")
++            }
++            guard v.isRegularFile == true else { continue }
++            let name = url.lastPathComponent.lowercased()
++            guard name == "beamng.drive.x64.exe" || name == "beamng.drive.exe" else { continue }
++            let parent = url.deletingLastPathComponent()
++            let gameRoot = parent.lastPathComponent.lowercased() == "bin64" ? parent.deletingLastPathComponent() : parent
++            var isDir: ObjCBool = false
++            guard fm.fileExists(atPath: gameRoot.appendingPathComponent("content").path, isDirectory: &isDir),
++                  isDir.boolValue else { continue }
++            candidates.append((url, name == "beamng.drive.x64.exe" ? 0 : 1, url.pathComponents.count))
++        }
++        guard let best = candidates.sorted(by: { a, b in
++            if a.rank != b.rank { return a.rank < b.rank }
++            if a.depth != b.depth { return a.depth < b.depth }
++            return a.url.path < b.url.path
++        }).first else {
++            throw Failure(message: "لم أعثر على ملف BeamNG.drive التنفيذي ومجلد content. اختر مجلد اللعبة الكامل أو ZIP لنسختك الأصلية.")
++        }
++        return best.url
++    }
++
++    /// Runs off the main thread. Never overwrites an existing game; a failed
++    /// import only removes the new staging directory. Keeps ZIP64 support
++    /// and CRC/path validation from the existing ItchArchive implementation.
++    static func importGame(_ source: URL, progress: (Double?) -> Void) throws -> String {
++        let fm = FileManager.default
++        let scope = source.startAccessingSecurityScopedResource()
++        defer { if scope { source.stopAccessingSecurityScopedResource() } }
++        let games = LibraryModel.drive.appendingPathComponent("Games", isDirectory: true)
++        try fm.createDirectory(at: games, withIntermediateDirectories: true)
++        let id = UUID().uuidString.lowercased()
++        let stage = games.appendingPathComponent(".mixplus-import-" + id, isDirectory: true)
++        let standard = games.appendingPathComponent("BeamNG.drive", isDirectory: true)
++        let target = fm.fileExists(atPath: standard.path) ?
++            games.appendingPathComponent("BeamNG.drive-" + String(id.prefix(8)), isDirectory: true) : standard
++        var installed = false
++        var moved = false
++        defer {
++            try? fm.removeItem(at: stage)
++            if installed && !moved { try? fm.removeItem(at: target) }
++        }
++        let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
++        if values.isSymbolicLink == true { throw Failure(message: "اختر مجلدًا أو ملف ZIP حقيقيًا.") }
++        if values.isDirectory == true {
++            _ = try locateExecutable(in: source)
++            // The picker's security-scoped directory grants access to its contents.
++            // Reject a directory containing the destination (recursive copy).
++            let src = source.resolvingSymlinksInPath().standardizedFileURL.path
++            let dst = stage.resolvingSymlinksInPath().standardizedFileURL.path
++            guard dst != src && !dst.hasPrefix(src + "/") else {
++                throw Failure(message: "اختر مجلد اللعبة فقط، وليس مجلد المحاكي بالكامل.")
++            }
++            progress(nil)
++            try fm.copyItem(at: source, to: stage)
++        } else {
++            guard source.pathExtension.lowercased() == "zip", ItchArchive.isZip(source) else {
++                throw Failure(message: "الاستيراد يدعم مجلد اللعبة أو ZIP فقط.")
++            }
++            let items = try ItchArchive.entries(source)
++            let total = items.reduce(UInt64(0)) { sum, item in
++                let (next, overflow) = sum.addingReportingOverflow(item.size)
++                return overflow ? UInt64.max : next
++            }
++            if let cap = try? games.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
++               let available = cap.volumeAvailableCapacityForImportantUsage,
++               available > 0, total > UInt64(available) {
++                throw Failure(message: "مساحة التخزين غير كافية لفك ضغط اللعبة.")
++            }
++            var previous = -1.0
++            try ItchArchive.unpack(source, to: stage) { done, total in
++                guard total > 0 else { return }
++                let fraction = min(1, Double(done) / Double(total))
++                if fraction - previous >= 0.01 || fraction == 1 {
++                    previous = fraction; progress(fraction)
++                }
++            }
++        }
++        let program = try locateExecutable(in: stage)
++        // Validate PE structure and ensure Madeira can actually reach it.
++        let inspected = try LibraryModel.inspect(program)
++        guard inspected.bits == 64 else { throw Failure(message: "اختر نسخة BeamNG لنظام Windows x64.") }
++        let rel = String(program.path.dropFirst(stage.path.count + 1))
++        try fm.moveItem(at: stage, to: target)
++        installed = true
++        let final = target.appendingPathComponent(rel)
++        guard let relative = LibraryModel.relativeToDrive(final) else {
++            throw Failure(message: "تعذر تسجيل موقع اللعبة في محرك التشغيل.")
++        }
++        try prepareFolders()
++        moved = true
++        progress(1)
++        return relative
++    }
++
++    /// Dedicated game user folder. Mod ZIPs stay compressed, as required by
++    /// BeamNG's Mod Manager. No copying files into the base game's content folder.
++    struct Mod: Identifiable {
++        let name: String
++        let enabled: Bool
++        let bytes: Int64
++        let kind: String
++        var id: String { (enabled ? "on:" : "off:") + name }
++        var url: URL { (enabled ? MixPlusBeam.mods : MixPlusBeam.disabled).appendingPathComponent(name) }
++        var title: String { URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent }
++    }
++
++    static func category(_ entries: [ItchArchive.Entry]) throws -> String {
++        let roots = Set(entries.map { String($0.name.split(separator: "/").first ?? "").lowercased() })
++        // A normal mod has top-level vehicles, levels, art, lua, or other content;
++        // ZIPs wrapping the mod in a parent folder won't load as-is.
++        let cars = roots.contains("vehicles"), maps = roots.contains("levels")
++        let allowed: Set<String> = ["vehicles", "levels", "art", "lua", "scripts", "ui", "unpacked", "mod_info", "settings", "sounds", "shaders", "locales"]
++        guard !roots.isDisjoint(with: allowed) else {
++            throw Failure(message: "هذا ZIP لا يبدو مود BeamNG صالحًا؛ يجب أن تكون مجلدات المود داخل ZIP مباشرة.")
++        }
++        if cars && maps { return "سيارات ومابات" }
++        if cars { return "سيارات" }
++        if maps { return "مابات" }
++        return "إضافات"
++    }
++
++    static func importMod(_ source: URL) throws {
++        let scope = source.startAccessingSecurityScopedResource()
++        defer { if scope { source.stopAccessingSecurityScopedResource() } }
++        try prepareFolders()
++        guard source.pathExtension.lowercased() == "zip", ItchArchive.isZip(source) else {
++            throw Failure(message: "اختر مودًا مضغوطًا بصيغة ZIP.")
++        }
++        let archive = try ItchArchive.entries(source)
++        _ = try category(archive)
++        // Refuse Windows programs inside this data-only import. Lua mods still
++        // execute in the game's own mod system: only import trusted sources.
++        let blocked: Set<String> = ["exe", "dll", "msi", "bat", "cmd", "ps1", "com", "scr"]
++        guard !archive.contains(where: { !$0.directory && blocked.contains(URL(fileURLWithPath: $0.name).pathExtension.lowercased()) }) else {
++            throw Failure(message: "المود يحتوي على ملفات تنفيذية غير مسموح بها.")
++        }
++        let name = source.lastPathComponent
++        guard !name.contains("\\"), !name.contains(":"), name.count <= 200 else {
++            throw Failure(message: "اسم ملف المود غير صالح.")
++        }
++        let fm = FileManager.default
++        let existing = try listMods()
++        guard !existing.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
++            throw Failure(message: "يوجد مود بهذا الاسم. احذفه أولًا إذا أردت تثبيت نسخة جديدة.")
++        }
++        let temporary = mods.appendingPathComponent("." + UUID().uuidString + ".importing")
++        defer { try? fm.removeItem(at: temporary) }
++        try fm.copyItem(at: source, to: temporary)
++        try fm.moveItem(at: temporary, to: mods.appendingPathComponent(name))
++    }
++
++    static func listMods() throws -> [Mod] {
++        try prepareFolders()
++        let fm = FileManager.default
++        var result: [Mod] = []
++        for (dir, enabled) in [(mods, true), (disabled, false)] {
++            for url in try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
++                guard url.pathExtension.lowercased() == "zip",
++                      let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
++                      info.isRegularFile == true, info.isSymbolicLink != true else { continue }
++                let type = (try? category(ItchArchive.entries(url))) ?? "غير متحقق"
++                result.append(Mod(name: url.lastPathComponent, enabled: enabled, bytes: Int64(info.fileSize ?? 0), kind: type))
++            }
++        }
++        return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
++    }
++
++    static func toggle(_ mod: Mod) throws {
++        try prepareFolders()
++        let destination = (mod.enabled ? disabled : mods).appendingPathComponent(mod.name)
++        guard !FileManager.default.fileExists(atPath: destination.path) else { throw Failure(message: "يوجد ملف بهذا الاسم في الوجهة.") }
++        try FileManager.default.moveItem(at: mod.url, to: destination)
++    }
++    static func delete(_ mod: Mod) throws { try FileManager.default.removeItem(at: mod.url) }
++}
++
++/// Arabic driving screen, rather than a replacement for the Windows runtime.
++/// Initial conservative policy, not a benchmark or a measured FPS estimate.
++/// Installed RAM and the process's remaining memory are different quantities.
++struct MixPlusAutoProfile {
++    let machine: String
++    let gpu: String
++    let cores: Int
++    let ramMiB: UInt64
++    let freeMiB: UInt64
++    let screenHz: Int
++    let mode: Int
++    let desiredFPS: Int
++    let resolution: String
++    let label: String
++    let reason: String
++
++    var capFPS: Int { mode == 3 ? 30 : mode == 4 ? 40 : 60 }
++
++    static func choose(ramMiB: UInt64, freeMiB: UInt64, cores: Int,
++                       hasMetal: Bool, thermalLimited: Bool, lowPower: Bool) -> (fps: Int, pixels: Int, label: String, reason: String) {
++        if !hasMetal || thermalLimited || lowPower || ramMiB < 7000 || freeMiB < 3000 {
++            return (30, 640 * 480, "خفيف", "ذاكرة محدودة أو وضع توفير الطاقة أو حرارة مرتفعة")
++        }
++        if ramMiB >= 10000 && freeMiB >= 4500 && cores >= 6 ||
++            ramMiB >= 7500 && freeMiB >= 4500 && cores >= 8 {
++            return (60, 1280 * 720, "أداء أعلى", "موارد أعلى متاحة — هدف تجريبي")
++        }
++        return (30, 960 * 540, "متوازن", "بداية محافظة لتقليل ضغط المحاكاة")
++    }
++
++    static func current() -> Self {
++        let p = ProcessInfo.processInfo
++        var sys = utsname()
++        let machine = uname(&sys) == 0 ? withUnsafePointer(to: &sys.machine) {
++            $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
++        } : "غير معروف"
++        let metal = MTLCreateSystemDefaultDevice()
++        let ram = p.physicalMemory >> 20
++        let free = jit_available_memory() >> 20
++        let thermalLimited = p.thermalState != .nominal
++        let plan = choose(ramMiB: ram, freeMiB: free, cores: p.activeProcessorCount,
++                          hasMetal: metal != nil, thermalLimited: thermalLimited,
++                          lowPower: p.isLowPowerModeEnabled)
++        let mode = plan.fps == 60 ? 1 : ProMotionIntent.has30Cap ? 3 : ProMotionIntent.has40Cap ? 4 : 1
++        let screen = ResolutionChoices.screen
++        let size = ResolutionChoices.shape(screen, pixels: plan.pixels)
++        return Self(machine: machine, gpu: metal?.name ?? "غير متاح", cores: p.activeProcessorCount,
++                    ramMiB: ram, freeMiB: free, screenHz: ProMotionIntent.panelMaxFPS, mode: mode,
++                    desiredFPS: plan.fps, resolution: "\(size.w)x\(size.h)", label: plan.label, reason: plan.reason)
++    }
++}
++
++/// The normal Madeira library/settings remain available in the next tabs.
++struct MixPlusBeamHome: View {
++    let play: (LibraryEntry) -> Void
++    let enableJIT: () -> Void
++    @ObservedObject private var model = LibraryModel.shared
++    @ObservedObject private var jit = LibraryJITState.shared
++    @AppStorage("mixplus.beam.entry") private var selectedID = ""
++    @AppStorage("mixplus.beam.fps") private var fps = 3
++    @AppStorage("mixplus.beam.autoPerformanceV4") private var automaticPerformance = true
++    @State private var autoProfile = MixPlusAutoProfile.current()
++    @AppStorage("mixplus.beam.opacity") private var opacity = 0.78
++    @AppStorage("mixplus.beam.size") private var controlSize = 1.0
++    @State private var showImporter = false
++    @State private var importingMods = false
++    @State private var busy = false
++    @State private var progress: Double?
++    @State private var status = ""
++    @State private var problem: String?
++    @State private var mods: [MixPlusBeam.Mod] = []
++    @State private var pendingDelete: MixPlusBeam.Mod?
++    @State private var page = 0
++    private let accent = Color(red: 0.24, green: 0.65, blue: 1)
++    private let base = Color(red: 0.055, green: 0.083, blue: 0.13)
++
++    private var entry: LibraryEntry? {
++        model.entries.first { $0.id.uuidString == selectedID && MixPlusBeam.isGame($0) }
++        ?? model.entries.last(where: MixPlusBeam.isGame)
++    }
++    private var ready: Bool { entry.map { (try? LibraryModel.executable($0.relativePath)) != nil } ?? false }
++    private var maxRate: Int { UIScreen.main.maximumFramesPerSecond }
++
++    var body: some View {
++        GeometryReader { geometry in
++            ScrollView {
++                VStack(alignment: .leading, spacing: 20) {
++                    HStack {
++                        VStack(alignment: .leading, spacing: 4) {
++                            Text("MixPlus Drive").font(.system(size: 27, weight: .black, design: .rounded))
++                            Text("محاكي ألعاب الكمبيوتر • Madeira").font(.caption).foregroundStyle(.secondary)
++                        }
++                        Spacer()
++                        Button { enableJIT() } label: {
++                            Label(jit.enabled ? "JIT مفعّل" : "تفعيل JIT", systemImage: jit.enabled ? "bolt.fill" : "bolt")
++                                .font(.subheadline.weight(.semibold)).padding(10)
++                                .background(accent.opacity(0.16), in: Capsule())
++                        }.disabled(jit.enabled || busy)
++                    }
++                    Picker("الأقسام", selection: $page) {
++                        Text("اللعبة").tag(0)
++                        Text("المودات").tag(1)
++                        Text("التحكم").tag(2)
++                    }.pickerStyle(.segmented)
++                    if page == 0 {
++                        if geometry.size.width >= 730 {
++                            HStack(alignment: .top, spacing: 18) {
++                                hero.frame(maxWidth: .infinity)
++                                performance.frame(width: min(320, geometry.size.width * 0.36))
++                            }
++                        } else { hero; performance }
++                    } else if page == 1 { modSection }
++                    else { controlsSection }
++                    if busy {
++                        VStack(alignment: .leading, spacing: 8) {
++                            Text(status).font(.callout)
++                            if let progress { ProgressView(value: progress).tint(accent) }
++                            else { ProgressView().tint(accent) }
++                        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
++                         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
++                    }
++                    if !busy && !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
++                    Text("المحرك: Madeira • GPL-3.0-or-later • محاكي تجريبي").font(.caption2).foregroundStyle(.secondary)
++                }.padding(22).frame(maxWidth: 1100).frame(maxWidth: .infinity)
++            }
++            .background(base.ignoresSafeArea())
++        }
++        .environment(\.layoutDirection, .rightToLeft)
++        .preferredColorScheme(.dark)
++        .tint(accent)
++        .fileImporter(isPresented: $showImporter, allowedContentTypes: importingMods ? [.zip] : [.folder, .zip], allowsMultipleSelection: importingMods) { result in
++            switch result {
++            case .success(let urls):
++                if importingMods { addMods(urls) }
++                else if let url = urls.first { addGame(url) }
++            case .failure(let error): problem = error.localizedDescription
++            }
++        }
++        .alert("تنبيه", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
++            Button("حسنًا", role: .cancel) { problem = nil }
++        } message: { Text(problem ?? "") }
++        .confirmationDialog("حذف المود نهائيًا؟", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }), titleVisibility: .visible) {
++            Button("حذف", role: .destructive) { if let mod = pendingDelete { change(mod, remove: true) }; pendingDelete = nil }
++            Button("إلغاء", role: .cancel) { pendingDelete = nil }
++        } message: { Text(pendingDelete?.name ?? "") }
++        .onAppear {
++            if fps == 3 && !ProMotionIntent.has30Cap { fps = 1 }
++            if fps == 0 && maxRate < 120 { fps = 1 }
++            autoProfile = MixPlusAutoProfile.current()
++            refreshMods()
++        }
++        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
++            autoProfile = .current()
++        }
++        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
++            autoProfile = .current()
++        }
++        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
++            autoProfile = .current()
++        }
++    }
++
++    private var hero: some View {
++        VStack(alignment: .leading, spacing: 18) {
++            HStack {
++                Image(systemName: "car.side.fill").font(.system(size: 65, weight: .light)).foregroundStyle(accent)
++                Spacer()
++                Image(systemName: ready ? "checkmark.shield.fill" : "externaldrive.badge.plus")
++                    .font(.title2).foregroundStyle(ready ? Color.green : Color.orange)
++            }
++            VStack(alignment: .leading, spacing: 5) {
++                Text("BEAMNG.DRIVE").font(.system(size: 32, weight: .heavy, design: .default))
++                    .minimumScaleFactor(0.65).lineLimit(1).environment(\.layoutDirection, .leftToRight)
++                Text(ready ? "ملفات اللعبة موجودة" : "لم يتم استيراد ملفات اللعبة").foregroundStyle(.secondary)
++            }
++            Button { startGame() } label: {
++                Label("تشغيل اللعبة", systemImage: "play.fill")
++                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 15)
++                    .foregroundStyle(.black).background(accent, in: RoundedRectangle(cornerRadius: 12))
++            }.buttonStyle(.plain).disabled(!ready || busy).opacity(ready && !busy ? 1 : 0.45)
++            Button { importingMods = false; showImporter = true } label: {
++                Label(ready ? "استيراد نسخة أخرى" : "استيراد ملفات اللعبة", systemImage: "folder.badge.plus")
++                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 13)
++                    .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
++            }.buttonStyle(.plain).disabled(busy)
++            Text("اختر مجلد اللعبة الكامل أو ZIP لنسخة Windows x64 التي تملكها. لا تُرفق اللعبة داخل التطبيق.")
++                .font(.footnote).foregroundStyle(.secondary)
++        }
++        .padding(25)
++        .background(LinearGradient(colors: [Color(red: 0.13, green: 0.23, blue: 0.37), base, Color(red: 0.23, green: 0.13, blue: 0.08)], startPoint: .topLeading, endPoint: .bottomTrailing),
++                    in: RoundedRectangle(cornerRadius: 24))
++        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(.white.opacity(0.12)))
++    }
++
++    private var performance: some View {
++        VStack(alignment: .leading, spacing: 12) {
++            Label("الأداء", systemImage: "gauge.with.dots.needle.67percent").font(.headline)
++            Button {
++                automaticPerformance = true
++                autoProfile = .current()
++            } label: {
++                VStack(alignment: .leading, spacing: 6) {
++                    HStack {
++                        Label("تلقائي", systemImage: "cpu").font(.headline)
++                        Spacer()
++                        if automaticPerformance { Image(systemName: "checkmark.circle.fill") }
++                    }
++                    Text("\(autoProfile.label) • حد \(autoProfile.capFPS) FPS")
++                        .font(.system(size: 19, weight: .bold, design: .rounded))
++                    Text(autoProfile.reason).font(.caption).foregroundStyle(.secondary)
++                    if autoProfile.capFPS != autoProfile.desiredFPS {
++                        Text("حد 30 غير متاح في المحرك؛ تم اختيار أقرب حد مدعوم.").font(.caption2).foregroundStyle(.secondary)
++                    }
++                    Text("الدقة الافتراضية: " + autoProfile.resolution)
++                        .font(.caption).foregroundStyle(.secondary)
++                }.frame(maxWidth: .infinity, alignment: .leading).padding(13)
++                    .background(automaticPerformance ? accent.opacity(0.16) : .white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
++            }.buttonStyle(.plain).disabled(busy)
++            VStack(alignment: .leading, spacing: 5) {
++                Text("مواصفات جهازك").font(.caption.weight(.semibold))
++                Text("الطراز: " + autoProfile.machine)
++                Text("معالج الرسوم: " + autoProfile.gpu)
++                Text("أنوية CPU المتاحة: \(autoProfile.cores)")
++                Text("الرام: \(autoProfile.ramMiB) MiB")
++                Text("الذاكرة المتاحة للتطبيق: \(autoProfile.freeMiB) MiB")
++                Text("تحديث الشاشة: \(autoProfile.screenHz) Hz")
++                Button { autoProfile = .current() } label: { Label("تحديث الفحص", systemImage: "arrow.clockwise") }.disabled(busy)
++            }.font(.caption).foregroundStyle(.secondary)
++            fpsCard(3, label: "30 FPS", subtitle: "توفير البطارية", symbol: "battery.50percent", available: ProMotionIntent.has30Cap)
++            fpsCard(1, label: "60 FPS", subtitle: "الأداء المتوازن", symbol: "speedometer", available: true)
++            fpsCard(0, label: maxRate >= 120 ? "120 FPS" : "أقصى تحديث", subtitle: "حسب شاشة الجهاز", symbol: "bolt.fill", available: maxRate >= 120)
++            Text("التلقائي يضبط دقة العرض وحد الفريمات عند التشغيل، ويخفض الحد عند الحرارة إذا كان مدعومًا. عداد FPS داخل اللعبة يقيس الأداء. الحدود ليست ضمانًا للتشغيل أو الفريمات.").font(.caption).foregroundStyle(.secondary)
++        }.padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
++    }
++
++    private func fpsCard(_ mode: Int, label: String, subtitle: String, symbol: String, available: Bool) -> some View {
++        Button { fps = mode; automaticPerformance = false } label: {
++            HStack(spacing: 12) {
++                Image(systemName: symbol).font(.title2).foregroundStyle(accent)
++                VStack(alignment: .leading, spacing: 2) {
++                    Text(label).font(.system(size: 23, weight: .bold, design: .rounded))
++                    Text(available ? subtitle : "غير مدعوم على هذا الجهاز").font(.caption).foregroundStyle(.secondary)
++                }
++                Spacer()
++                if !automaticPerformance && fps == mode { Image(systemName: "checkmark.circle.fill").foregroundStyle(accent) }
++            }.padding(14).background(!automaticPerformance && fps == mode ? accent.opacity(0.16) : .white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
++        }.buttonStyle(.plain).disabled(!available || busy).opacity(available ? 1 : 0.45)
++    }
++
++    private var modSection: some View {
++        VStack(alignment: .leading, spacing: 13) {
++            HStack {
++                Text("المودات").font(.title2.bold())
++                Spacer()
++                Button { importingMods = true; showImporter = true } label: { Label("تركيب مود", systemImage: "plus.circle.fill").font(.headline) }.disabled(busy)
++            }
++            Text("استورد ZIP من الملفات. المود يبقى مضغوطًا في مجلد mods الفعلي للعبة. استخدم مودات موثوقة ومتوافقة مع إصدارك.").font(.footnote).foregroundStyle(.secondary)
++            if mods.isEmpty {
++                ContentUnavailableView("لا توجد مودات", systemImage: "shippingbox", description: Text("اضغط تركيب مود واختر ملفًا مضغوطًا."))
++            }
++            ForEach(mods) { mod in
++                HStack(spacing: 12) {
++                    Image(systemName: mod.kind.contains("سيارات") ? "car.fill" : mod.kind.contains("مابات") ? "map.fill" : "shippingbox.fill")
++                        .font(.title2).foregroundStyle(accent).frame(width: 40)
++                    VStack(alignment: .leading, spacing: 4) {
++                        Text(mod.title).font(.headline).lineLimit(2)
++                        Text(mod.kind + " • " + ByteCountFormatter.string(fromByteCount: mod.bytes, countStyle: .file))
++                            .font(.caption).foregroundStyle(.secondary)
++                    }
++                    Spacer()
++                    Toggle(mod.enabled ? "تشغيل" : "إيقاف", isOn: Binding(get: { mod.enabled }, set: { _ in change(mod, remove: false) }))
++                        .labelsHidden().disabled(busy).accessibilityLabel(mod.enabled ? "تعطيل المود" : "تفعيل المود")
++                    Button(role: .destructive) { pendingDelete = mod } label: { Image(systemName: "trash") }.disabled(busy)
++                }.padding(15).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
++            }
++            Button { refreshMods() } label: { Label("تحديث المودات", systemImage: "arrow.clockwise") }.disabled(busy)
++        }
++    }
++
++    private var controlsSection: some View {
++        VStack(alignment: .leading, spacing: 15) {
++            Text("أزرار القيادة باللمس").font(.title2.bold())
++            Text("يتم إرسال المفاتيح إلى اللعبة نفسها عبر Madeira. اختر تحرير التحكم داخل الجلسة لتحريك الأزرار وتغيير وظائفها.")
++                .font(.footnote).foregroundStyle(.secondary)
++            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 10) {
++                ForEach(MixPlusDrivingControls.buttons, id: \.vk) { item in
++                    VStack(spacing: 6) {
++                        Image(systemName: item.symbol).font(.title2)
++                        Text(item.label).font(.caption.weight(.semibold))
++                    }.frame(maxWidth: .infinity, minHeight: 62)
++                     .background(accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 13))
++                }
++            }
++            LabeledContent("شفافية الأزرار") { Slider(value: $opacity, in: 0.15...1).frame(maxWidth: 260) }
++            LabeledContent("حجم الأزرار") { Slider(value: $controlSize, in: 0.5...1.5).frame(maxWidth: 260) }
++            Button { resetControls() } label: { Label("إعادة توزيع أزرار القيادة", systemImage: "arrow.counterclockwise") }.disabled(busy)
++        }.padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
++    }
++
++    private func startGame() {
++        guard var entry, ready, !busy else { return }
++        do { try MixPlusBeam.prepareFolders() }
++        catch { problem = error.localizedDescription; return }
++        // The per-game profile is passed to the normal JIT/Wine/FEX renderer.
++        let alreadyConfigured = entry.arguments == MixPlusBeam.userArgument
++        entry.arguments = MixPlusBeam.userArgument
++        entry.touchControls = true
++        if entry.controls?.isEmpty != false || !alreadyConfigured {
++            entry.controls = MixPlusDrivingControls.layout(for: ControlPresetsModel.currentScreen())
++            entry.controlLayout = MixPlusDrivingControls.id
++            entry.zones = []
++        }
++        entry.controlOpacity = opacity
++        entry.controlSize = controlSize
++        applyPerformance(to: &entry)
++        model.save(entry)
++        play(entry)
++    }
++
++    private func applyPerformance(to entry: inout LibraryEntry) {
++        entry.mixPlusAutoPerformance = automaticPerformance
++        if automaticPerformance {
++            autoProfile = .current()
++            entry.fpsMode = autoProfile.mode
++            entry.resolution = autoProfile.resolution
++            // Report actual presented frames rather than experimental interpolation.
++            entry.frameGeneration = false
++            entry.metalFXUpscale = nil
++        } else {
++            entry.fpsMode = fps == 0 && maxRate < 120 ? 1 : Int(ProMotionIntent.supportedMode(fps))
++        }
++        entry.performance = true
++    }
++
++    private func resetControls() {
++        guard var entry else { status = "سيتم استخدام أزرار القيادة عند استيراد اللعبة."; return }
++        entry.controls = MixPlusDrivingControls.layout(for: ControlPresetsModel.currentScreen())
++        entry.controlLayout = MixPlusDrivingControls.id
++        entry.zones = []
++        entry.touchControls = true
++        model.save(entry)
++        status = "تمت إعادة توزيع الأزرار."
++    }
++
++    private func addGame(_ url: URL) {
++        busy = true; status = "جاري استيراد اللعبة…"; progress = nil
++        Task { @MainActor in
++            defer { busy = false; progress = nil }
++            do {
++                let relative = try await Task.detached(priority: .userInitiated) {
++                    try MixPlusBeam.importGame(url) { fraction in
++                        DispatchQueue.main.async { progress = fraction }
++                    }
++                }.value
++                let file = LibraryModel.drive.appendingPathComponent(relative)
++                var newEntry = try LibraryModel.inspect(file)
++                newEntry.title = "BeamNG.drive"
++                newEntry.arguments = MixPlusBeam.userArgument
++                newEntry.touchControls = true
++                newEntry.controls = MixPlusDrivingControls.layout(for: ControlPresetsModel.currentScreen())
++                newEntry.controlLayout = MixPlusDrivingControls.id
++                newEntry.zones = []
++                applyPerformance(to: &newEntry)
++                newEntry.controlOpacity = opacity
++                newEntry.controlSize = controlSize
++                newEntry.performance = true
++                model.save(newEntry)
++                guard model.entries.contains(where: { $0.id == newEntry.id }) else { throw MixPlusBeam.Failure(message: "استوردت الملفات، لكن تعذر تسجيلها في المكتبة.") }
++                selectedID = newEntry.id.uuidString
++                status = "تم استيراد ملفات اللعبة. فعّل JIT ثم اضغط تشغيل."
++            } catch { problem = error.localizedDescription; status = "" }
++        }
++    }
++
++    private func addMods(_ urls: [URL]) {
++        guard !urls.isEmpty else { return }
++        busy = true; progress = nil; status = "جاري تركيب المودات…"
++        Task { @MainActor in
++            defer { busy = false; progress = nil }
++            let results = await Task.detached(priority: .userInitiated) {
++                var success = 0; var errors: [String] = []
++                for url in urls {
++                    do { try MixPlusBeam.importMod(url); success += 1 }
++                    catch { errors.append(url.lastPathComponent + ": " + error.localizedDescription) }
++                }
++                let records = (try? MixPlusBeam.listMods()) ?? []
++                return (success, errors, records)
++            }.value
++            mods = results.2
++            status = "تم تركيب \(results.0) مود."
++            if !results.1.isEmpty { problem = results.1.joined(separator: "\n") }
++        }
++    }
++
++    private func refreshMods() {
++        guard !busy else { return }
++        busy = true; progress = nil; status = "جاري قراءة المودات…"
++        Task { @MainActor in
++            defer { busy = false; progress = nil }
++            do { mods = try await Task.detached(priority: .utility) { try MixPlusBeam.listMods() }.value; status = "" }
++            catch { problem = error.localizedDescription; status = "" }
++        }
++    }
++
++    private func change(_ mod: MixPlusBeam.Mod, remove: Bool) {
++        guard !busy else { return }
++        busy = true; progress = nil; status = "جاري تحديث المود…"
++        Task { @MainActor in
++            defer { busy = false; progress = nil }
++            do {
++                mods = try await Task.detached(priority: .utility) {
++                    if remove { try MixPlusBeam.delete(mod) } else { try MixPlusBeam.toggle(mod) }
++                    return try MixPlusBeam.listMods()
++                }.value
++                status = remove ? "تم حذف المود." : (mod.enabled ? "تم تعطيل المود." : "تم تفعيل المود.")
++            } catch { problem = error.localizedDescription; status = "" }
++        }
++    }
++}
+diff --git a/app/Madeira/TouchControlPresets.swift b/app/Madeira/TouchControlPresets.swift
+index 263dd9e..361aee1 100644
+--- a/app/Madeira/TouchControlPresets.swift
++++ b/app/Madeira/TouchControlPresets.swift
+@@ -229,12 +229,90 @@ enum ControlPresetLayout {
+     }
+ }
+ 
++
++/// BeamNG's default Windows keyboard bindings. The host sends the actual VK
++/// key-down / key-up through the pre-existing TouchControlButton input path.
++/// Only display titles/symbols are customized, not the input engine.
++enum MixPlusDrivingControls {
++    static let id = "builtin.mixplus.beam"
++    static let name = "قيادة BeamNG باللمس"
++
++    struct DrivingButton {
++        let vk: Int32
++        let label: String
++        let symbol: String
++    }
++
++    static let buttons: [DrivingButton] = [
++        .init(vk: 0x25, label: "يسار", symbol: "chevron.left"),
++        .init(vk: 0x27, label: "يمين", symbol: "chevron.right"),
++        .init(vk: 0x26, label: "بنزين", symbol: "arrow.up"),
++        .init(vk: 0x28, label: "فرامل", symbol: "arrow.down"),
++        .init(vk: 0x20, label: "هاند بريك", symbol: "hand.raised.fill"),
++        .init(vk: 0x48, label: "بوري", symbol: "speaker.wave.2.fill"),
++        .init(vk: 0x4E, label: "أنوار", symbol: "light.max"),
++        .init(vk: 0x43, label: "كاميرا", symbol: "camera.fill"),
++        .init(vk: 0x58, label: "قير +", symbol: "plus"),
++        .init(vk: 0x5A, label: "قير −", symbol: "minus"),
++        .init(vk: 0x52, label: "إصلاح", symbol: "arrow.counterclockwise"),
++        .init(vk: 0x51, label: "نوع القير", symbol: "gearshape"),
++        .init(vk: 0x1B, label: "القائمة", symbol: "pause.fill"),
++        .init(vk: 0x0D, label: "اختيار", symbol: "checkmark")
++    ]
++
++    static func layout(for screen: ControlPresetScreen) -> [TouchControl] {
++        let s = screen.landscape
++        let w = s.width, h = s.height
++        guard w > 0, h > 0 else { return [] }
++        let k = min(max(h / 400, 0.8), 1.30)
++        let (l, r, t, b) = ControlPresetLayout.margins(s)
++        let big = 1.07 * k, small = 0.67 * k
++        let bigD = 64 * big, smallD = 64 * small
++        let gap = 9 * k
++        var result: [TouchControl] = []
++        func add(_ code: Int32, _ x: Double, _ y: Double, _ scale: Double) {
++            guard let descriptor = buttons.first(where: { $0.vk == code }) else { return }
++            var button = TouchControl()
++            button.action = .key(code)
++            button.displayLabel = descriptor.label
++            button.displaySymbol = descriptor.symbol
++            button.nx = x / w; button.ny = y / h; button.scale = scale
++            result.append(button)
++        }
++        let left = l + bigD / 2 + gap
++        let right = w - r - bigD / 2 - gap
++        let bottom = h - b - bigD / 2 - gap
++        add(0x25, left, bottom, big)
++        add(0x27, left + bigD + gap, bottom, big)
++        add(0x26, right, bottom, big)
++        add(0x28, right - bigD - gap, bottom, big)
++        add(0x20, right, bottom - bigD - gap, big)
++        // Two edge clusters leave the central runtime menu and road visible.
++        let top = t + smallD / 2 + gap
++        let x0 = l + smallD / 2 + gap
++        let x1 = w - r - smallD / 2 - gap
++        let step = smallD + gap
++        add(0x48, x0, top, small)
++        add(0x4E, x0 + step, top, small)
++        add(0x43, x0 + 2 * step, top, small)
++        add(0x52, x0, top + step, small)
++        add(0x1B, x1, top, small)
++        add(0x0D, x1 - step, top, small)
++        add(0x51, x1 - 2 * step, top, small)
++        add(0x58, x1, top + step, small)
++        add(0x5A, x1 - step, top + step, small)
++        return result
++    }
++}
++
+ /// The layout list: built-ins (read-only, in code), then the user's own
+ /// (persisted). Pure value type; `ControlPresetsModel` owns the file.
+ struct ControlPresetStore: Equatable {
+     static let builtIns: [ControlPreset] = [
+         ControlPreset(id: ControlPresetLayout.xboxID, name: ControlPresetLayout.xboxName,
+                       controls: ControlPresetLayout.xbox(for: .referencePhone)),
++        ControlPreset(id: MixPlusDrivingControls.id, name: MixPlusDrivingControls.name,
++                      controls: MixPlusDrivingControls.layout(for: .referencePhone)),
+     ]
+     static let maxNameLength = 40
+ 
+@@ -338,6 +416,10 @@ struct ControlPresetStore: Equatable {
+             let fitted = ControlPresetLayout.xbox(for: screen)
+             if !fitted.isEmpty { controls = fitted }
+         }
++        if p.id == MixPlusDrivingControls.id, let screen {
++            let fitted = MixPlusDrivingControls.layout(for: screen)
++            if !fitted.isEmpty { controls = fitted }
++        }
+         return controls.map { c in
+             var c = c
+             c.id = UUID()
 diff --git a/tests/host/check-control-presets.py b/tests/host/check-control-presets.py
+index ff4d9bc..fe69b6f 100644
 --- a/tests/host/check-control-presets.py
 +++ b/tests/host/check-control-presets.py
-@@ -107,8 +107,8 @@
+@@ -107,8 +107,8 @@ require(ids.count == expected.count, "built-in controls have distinct ids")
  
  // --- The Xbox controller preset as data: what a user is offered and what each button does.
  let builtIn = ControlPresetStore.builtIns
@@ -1952,11 +2122,10 @@ diff --git a/tests/host/check-control-presets.py b/tests/host/check-control-pres
  require(builtIn[0].controls.count == 18 && Set(builtIn[0].controls.compactMap { $0.action.padName }) == Set(expected),
          "the built-in binds the 18 controller inputs, none twice")
  require(builtIn[0].controls.allSatisfy { c in
-@@ -122,6 +122,21 @@
- require(one.resolvedID(ControlPresetLayout.xboxID) == ControlPresetLayout.xboxID && one.resolvedID("u") == "u",
+@@ -123,6 +123,21 @@ require(one.resolvedID(ControlPresetLayout.xboxID) == ControlPresetLayout.xboxID
          "a game's remembered built-in or custom layout resolves")
  require(one.resolvedID("gone") == nil && one.resolvedID(nil) == nil, "a deleted or absent layout resolves to none")
-+
+ 
 +// --- MixPlus driving presets use real Windows virtual keys.
 +for (label, screen) in screens {
 +    let cs = MixPlusDrivingControls.layout(for: screen)
@@ -1971,6 +2140,7 @@ diff --git a/tests/host/check-control-presets.py b/tests/host/check-control-pres
 +    require(boxes.enumerated().allSatisfy { (i, a) in boxes.dropFirst(i + 1).allSatisfy { !a.intersects($0) } },
 +            "driving controls not overlapping: " + label)
 +}
- 
++
  // --- The key sticks carry a glyph that tells them apart; nothing else does.
  require(ControlAction.joystickWASD.stickGlyph == "keyboard", "the WASD stick's glyph is the keyboard")
+ require(ControlAction.joystickArrows.stickGlyph == "arrow.up.and.down.and.arrow.left.and.right",
