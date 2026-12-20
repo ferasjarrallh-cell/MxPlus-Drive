@@ -33403,7 +33403,7 @@ index cd82989..61866fc 100644
                     programs: ["monster_hunter_stories_3_twisted_reflection_trial.exe"], steamPrograms: [], list: monsterHunterStories3Trial),
          SteamTitle(appIDs: [787480], folders: ["phoenix wright ace attorney trilogy"],
 diff --git a/app/Madeira/Info.plist b/app/Madeira/Info.plist
-index 15c078a..0585571 100644
+index 15c078a..2719a56 100644
 --- a/app/Madeira/Info.plist
 +++ b/app/Madeira/Info.plist
 @@ -16,7 +16,7 @@
@@ -33411,10 +33411,19 @@ index 15c078a..0585571 100644
  	<string>en</string>
  	<key>CFBundleDisplayName</key>
 -	<string>Madeira</string>
-+	<string>MixPlus Drive</string>
++	<string>محاكي الحوادث</string>
  	<key>CFBundleDocumentTypes</key>
  	<array>
  		<dict>
+@@ -39,7 +39,7 @@
+ 	<key>CFBundleInfoDictionaryVersion</key>
+ 	<string>6.0</string>
+ 	<key>CFBundleName</key>
+-	<string>$(PRODUCT_NAME)</string>
++	<string>محاكي الحوادث</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>APPL</string>
+ 	<key>CFBundleShortVersionString</key>
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
 index 651c0d2..06adfb0 100644
 --- a/app/Madeira/Library.swift
@@ -34613,7 +34622,7 @@ index 25536ba..e3e3fc6 100644
 +}
 diff --git a/app/Madeira/MixPlusBeam.swift b/app/Madeira/MixPlusBeam.swift
 new file mode 100644
-index 0000000..d8d7b38
+index 0000000..bf3a3d5
 --- /dev/null
 +++ b/app/Madeira/MixPlusBeam.swift
 @@ -0,0 +1,675 @@
@@ -34931,7 +34940,7 @@ index 0000000..d8d7b38
 +                VStack(alignment: .leading, spacing: 20) {
 +                    HStack {
 +                        VStack(alignment: .leading, spacing: 4) {
-+                            Text("MixPlus Drive").font(.system(size: 27, weight: .black, design: .rounded))
++                            Text("محاكي الحوادث").font(.system(size: 27, weight: .black, design: .rounded))
 +                            Text("محاكي ألعاب الكمبيوتر • Madeira").font(.caption).foregroundStyle(.secondary)
 +                        }
 +                        Spacer()
