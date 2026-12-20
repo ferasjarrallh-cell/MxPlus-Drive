@@ -1,0 +1,38 @@
+workflows:
+  mixplus-drive:
+    name: MixPlus Drive - iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      vars:
+        MADEIRA_REPO: https://github.com/willfaust/Madeira.git
+        MADEIRA_BASE: fbad430410b4075192166172447c859714726de9
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+    scripts:
+      - name: Prepare Madeira and MixPlus changes
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          test "$(uname -s)" = Darwin
+          git clone --no-checkout "$MADEIRA_REPO" upstream-madeira
+          cd upstream-madeira
+          git checkout --detach "$MADEIRA_BASE"
+          git apply --check "$CM_BUILD_DIR/mixplus-drive.patch"
+          git apply "$CM_BUILD_DIR/mixplus-drive.patch"
+          git submodule update --init --recursive
+      - name: Build native emulator and package IPA
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          for cmd in xcodebuild xcrun brew rustup python3; do
+            command -v "$cmd" >/dev/null || { echo "Missing prerequisite: $cmd"; exit 1; }
+          done
+          cd "$CM_BUILD_DIR/upstream-madeira"
+          bash tools/build-ipa.sh
+          test -s dist/Madeira.ipa
+          unzip -tq dist/Madeira.ipa
+          mkdir -p "$CM_BUILD_DIR/output"
+          cp dist/Madeira.ipa "$CM_BUILD_DIR/output/MixPlus-Drive.ipa"
+    artifacts:
+      - output/MixPlus-Drive.ipa
