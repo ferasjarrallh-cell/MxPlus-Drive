@@ -1,0 +1,51 @@
+name: MixPlus Drive IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      JOBS: "2"
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build MixPlus V3
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          df -h .
+          xcodebuild -version
+          export CM_BUILD_DIR="$GITHUB_WORKSPACE"
+          ruby -ryaml -e '
+            w = YAML.safe_load(File.read("codemagic.yaml")).fetch("workflows").fetch("mixplus-drive")
+            abort "Expected V3" unless w.fetch("name").include?("V3")
+            w.fetch("environment").fetch("vars").each { |k,v| ENV[k] = v.to_s }
+            ENV.delete("GITHUB_ACTIONS")
+            w.fetch("scripts").each do |s|
+              puts s.fetch("name")
+              STDOUT.flush
+              abort "Build failed" unless system("/bin/bash", "-e", "-o", "pipefail", "-c", s.fetch("script"))
+            end
+          '
+          test -s output/MixPlus-Drive.ipa
+          unzip -tq output/MixPlus-Drive.ipa
+
+      - name: Upload IPA as ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: MixPlus-Drive
+          path: output/MixPlus-Drive.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
