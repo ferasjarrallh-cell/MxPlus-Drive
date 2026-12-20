@@ -1,0 +1,1976 @@
+diff --git a/app/Madeira/MixPlusBeam.swift b/app/Madeira/MixPlusBeam.swift
+new file mode 100644
+--- /dev/null
++++ b/app/Madeira/MixPlusBeam.swift
+@@ -0,0 +1,534 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// MixPlus Drive additions to Madeira. Retain upstream license and notices.
++import Foundation
++import SwiftUI
++import UniformTypeIdentifiers
++import UIKit
++
++/// The existing Madeira runtime executes the Windows program. This layer
++/// imports the user's own game and mods into the actual Wine C: drive.
++enum MixPlusBeam {
++    static let userArgument = "-userpath \"C:\\MixPlusBeam\\User\""
++    static var root: URL { LibraryModel.drive.appendingPathComponent("MixPlusBeam", isDirectory: true) }
++    static var userFolder: URL { root.appendingPathComponent("User", isDirectory: true) }
++    static var mods: URL { userFolder.appendingPathComponent("mods", isDirectory: true) }
++    static var disabled: URL { root.appendingPathComponent("DisabledMods", isDirectory: true) }
++
++    struct Failure: LocalizedError {
++        var message: String
++        var errorDescription: String? { message }
++    }
++
++    static func prepareFolders() throws {
++        for path in [mods, disabled] {
++            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
++        }
++    }
++
++    static func isGame(_ entry: LibraryEntry) -> Bool {
++        let name = URL(fileURLWithPath: entry.relativePath).lastPathComponent.lowercased()
++        return entry.steamAppID == nil && entry.desktop != true &&
++            ["beamng.drive.x64.exe", "beamng.drive.exe"].contains(name)
++    }
++
++    /// Prefer the actual x64 executable rather than the Windows launcher.
++    static func locateExecutable(in folder: URL) throws -> URL {
++        let fm = FileManager.default
++        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey]
++        guard let scan = fm.enumerator(at: folder, includingPropertiesForKeys: keys,
++                                      options: []) else {
++            throw Failure(message: "تعذر قراءة مجلد اللعبة.")
++        }
++        var candidates: [(url: URL, rank: Int, depth: Int)] = []
++        for case let url as URL in scan {
++            let v = try url.resourceValues(forKeys: Set(keys))
++            if v.isSymbolicLink == true {
++                scan.skipDescendants()
++                throw Failure(message: "المجلد يحتوي على روابط رمزية غير مدعومة.")
++            }
++            guard v.isRegularFile == true else { continue }
++            let name = url.lastPathComponent.lowercased()
++            guard name == "beamng.drive.x64.exe" || name == "beamng.drive.exe" else { continue }
++            let parent = url.deletingLastPathComponent()
++            let gameRoot = parent.lastPathComponent.lowercased() == "bin64" ? parent.deletingLastPathComponent() : parent
++            var isDir: ObjCBool = false
++            guard fm.fileExists(atPath: gameRoot.appendingPathComponent("content").path, isDirectory: &isDir),
++                  isDir.boolValue else { continue }
++            candidates.append((url, name == "beamng.drive.x64.exe" ? 0 : 1, url.pathComponents.count))
++        }
++        guard let best = candidates.sorted(by: { a, b in
++            if a.rank != b.rank { return a.rank < b.rank }
++            if a.depth != b.depth { return a.depth < b.depth }
++            return a.url.path < b.url.path
++        }).first else {
++            throw Failure(message: "لم أعثر على ملف BeamNG.drive التنفيذي ومجلد content. اختر مجلد اللعبة الكامل أو ZIP لنسختك الأصلية.")
++        }
++        return best.url
++    }
++
++    /// Runs off the main thread. Never overwrites an existing game; a failed
++    /// import only removes the new staging directory. Keeps ZIP64 support
++    /// and CRC/path validation from the existing ItchArchive implementation.
++    static func importGame(_ source: URL, progress: (Double?) -> Void) throws -> String {
++        let fm = FileManager.default
++        let scope = source.startAccessingSecurityScopedResource()
++        defer { if scope { source.stopAccessingSecurityScopedResource() } }
++        let games = LibraryModel.drive.appendingPathComponent("Games", isDirectory: true)
++        try fm.createDirectory(at: games, withIntermediateDirectories: true)
++        let id = UUID().uuidString.lowercased()
++        let stage = games.appendingPathComponent(".mixplus-import-" + id, isDirectory: true)
++        let standard = games.appendingPathComponent("BeamNG.drive", isDirectory: true)
++        let target = fm.fileExists(atPath: standard.path) ?
++            games.appendingPathComponent("BeamNG.drive-" + String(id.prefix(8)), isDirectory: true) : standard
++        var installed = false
++        var moved = false
++        defer {
++            try? fm.removeItem(at: stage)
++            if installed && !moved { try? fm.removeItem(at: target) }
++        }
++        let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
++        if values.isSymbolicLink == true { throw Failure(message: "اختر مجلدًا أو ملف ZIP حقيقيًا.") }
++        if values.isDirectory == true {
++            _ = try locateExecutable(in: source)
++            // The picker's security-scoped directory grants access to its contents.
++            // Reject a directory containing the destination (recursive copy).
++            let src = source.resolvingSymlinksInPath().standardizedFileURL.path
++            let dst = stage.resolvingSymlinksInPath().standardizedFileURL.path
++            guard dst != src && !dst.hasPrefix(src + "/") else {
++                throw Failure(message: "اختر مجلد اللعبة فقط، وليس مجلد المحاكي بالكامل.")
++            }
++            progress(nil)
++            try fm.copyItem(at: source, to: stage)
++        } else {
++            guard source.pathExtension.lowercased() == "zip", ItchArchive.isZip(source) else {
++                throw Failure(message: "الاستيراد يدعم مجلد اللعبة أو ZIP فقط.")
++            }
++            let items = try ItchArchive.entries(source)
++            let total = items.reduce(UInt64(0)) { sum, item in
++                let (next, overflow) = sum.addingReportingOverflow(item.size)
++                return overflow ? UInt64.max : next
++            }
++            if let cap = try? games.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
++               let available = cap.volumeAvailableCapacityForImportantUsage,
++               available > 0, total > UInt64(available) {
++                throw Failure(message: "مساحة التخزين غير كافية لفك ضغط اللعبة.")
++            }
++            var previous = -1.0
++            try ItchArchive.unpack(source, to: stage) { done, total in
++                guard total > 0 else { return }
++                let fraction = min(1, Double(done) / Double(total))
++                if fraction - previous >= 0.01 || fraction == 1 {
++                    previous = fraction; progress(fraction)
++                }
++            }
++        }
++        let program = try locateExecutable(in: stage)
++        // Validate PE structure and ensure Madeira can actually reach it.
++        let inspected = try LibraryModel.inspect(program)
++        guard inspected.bits == 64 else { throw Failure(message: "اختر نسخة BeamNG لنظام Windows x64.") }
++        let rel = String(program.path.dropFirst(stage.path.count + 1))
++        try fm.moveItem(at: stage, to: target)
++        installed = true
++        let final = target.appendingPathComponent(rel)
++        guard let relative = LibraryModel.relativeToDrive(final) else {
++            throw Failure(message: "تعذر تسجيل موقع اللعبة في محرك التشغيل.")
++        }
++        try prepareFolders()
++        moved = true
++        progress(1)
++        return relative
++    }
++
++    /// Dedicated game user folder. Mod ZIPs stay compressed, as required by
++    /// BeamNG's Mod Manager. No copying files into the base game's content folder.
++    struct Mod: Identifiable {
++        let name: String
++        let enabled: Bool
++        let bytes: Int64
++        let kind: String
++        var id: String { (enabled ? "on:" : "off:") + name }
++        var url: URL { (enabled ? MixPlusBeam.mods : MixPlusBeam.disabled).appendingPathComponent(name) }
++        var title: String { URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent }
++    }
++
++    static func category(_ entries: [ItchArchive.Entry]) throws -> String {
++        let roots = Set(entries.map { String($0.name.split(separator: "/").first ?? "").lowercased() })
++        // A normal mod has top-level vehicles, levels, art, lua, or other content;
++        // ZIPs wrapping the mod in a parent folder won't load as-is.
++        let cars = roots.contains("vehicles"), maps = roots.contains("levels")
++        let allowed: Set<String> = ["vehicles", "levels", "art", "lua", "scripts", "ui", "unpacked", "mod_info", "settings", "sounds", "shaders", "locales"]
++        guard !roots.isDisjoint(with: allowed) else {
++            throw Failure(message: "هذا ZIP لا يبدو مود BeamNG صالحًا؛ يجب أن تكون مجلدات المود داخل ZIP مباشرة.")
++        }
++        if cars && maps { return "سيارات ومابات" }
++        if cars { return "سيارات" }
++        if maps { return "مابات" }
++        return "إضافات"
++    }
++
++    static func importMod(_ source: URL) throws {
++        let scope = source.startAccessingSecurityScopedResource()
++        defer { if scope { source.stopAccessingSecurityScopedResource() } }
++        try prepareFolders()
++        guard source.pathExtension.lowercased() == "zip", ItchArchive.isZip(source) else {
++            throw Failure(message: "اختر مودًا مضغوطًا بصيغة ZIP.")
++        }
++        let archive = try ItchArchive.entries(source)
++        _ = try category(archive)
++        // Refuse Windows programs inside this data-only import. Lua mods still
++        // execute in the game's own mod system: only import trusted sources.
++        let blocked: Set<String> = ["exe", "dll", "msi", "bat", "cmd", "ps1", "com", "scr"]
++        guard !archive.contains(where: { !$0.directory && blocked.contains(URL(fileURLWithPath: $0.name).pathExtension.lowercased()) }) else {
++            throw Failure(message: "المود يحتوي على ملفات تنفيذية غير مسموح بها.")
++        }
++        let name = source.lastPathComponent
++        guard !name.contains("\\"), !name.contains(":"), name.count <= 200 else {
++            throw Failure(message: "اسم ملف المود غير صالح.")
++        }
++        let fm = FileManager.default
++        let existing = try listMods()
++        guard !existing.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
++            throw Failure(message: "يوجد مود بهذا الاسم. احذفه أولًا إذا أردت تثبيت نسخة جديدة.")
++        }
++        let temporary = mods.appendingPathComponent("." + UUID().uuidString + ".importing")
++        defer { try? fm.removeItem(at: temporary) }
++        try fm.copyItem(at: source, to: temporary)
++        try fm.moveItem(at: temporary, to: mods.appendingPathComponent(name))
++    }
++
++    static func listMods() throws -> [Mod] {
++        try prepareFolders()
++        let fm = FileManager.default
++        var result: [Mod] = []
++        for (dir, enabled) in [(mods, true), (disabled, false)] {
++            for url in try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
++                guard url.pathExtension.lowercased() == "zip",
++                      let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
++                      info.isRegularFile == true, info.isSymbolicLink != true else { continue }
++                let type = (try? category(ItchArchive.entries(url))) ?? "غير متحقق"
++                result.append(Mod(name: url.lastPathComponent, enabled: enabled, bytes: Int64(info.fileSize ?? 0), kind: type))
++            }
++        }
++        return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
++    }
++
++    static func toggle(_ mod: Mod) throws {
++        try prepareFolders()
++        let destination = (mod.enabled ? disabled : mods).appendingPathComponent(mod.name)
++        guard !FileManager.default.fileExists(atPath: destination.path) else { throw Failure(message: "يوجد ملف بهذا الاسم في الوجهة.") }
++        try FileManager.default.moveItem(at: mod.url, to: destination)
++    }
++    static func delete(_ mod: Mod) throws { try FileManager.default.removeItem(at: mod.url) }
++}
++
++/// Arabic driving screen, rather than a replacement for the Windows runtime.
++/// The normal Madeira library/settings remain available in the next tabs.
++struct MixPlusBeamHome: View {
++    let play: (LibraryEntry) -> Void
++    let enableJIT: () -> Void
++    @ObservedObject private var model = LibraryModel.shared
++    @ObservedObject private var jit = LibraryJITState.shared
++    @AppStorage("mixplus.beam.entry") private var selectedID = ""
++    @AppStorage("mixplus.beam.fps") private var fps = 3
++    @AppStorage("mixplus.beam.opacity") private var opacity = 0.78
++    @AppStorage("mixplus.beam.size") private var controlSize = 1.0
++    @State private var showImporter = false
++    @State private var importingMods = false
++    @State private var busy = false
++    @State private var progress: Double?
++    @State private var status = ""
++    @State private var problem: String?
++    @State private var mods: [MixPlusBeam.Mod] = []
++    @State private var pendingDelete: MixPlusBeam.Mod?
++    @State private var page = 0
++    private let accent = Color(red: 0.24, green: 0.65, blue: 1)
++    private let base = Color(red: 0.055, green: 0.083, blue: 0.13)
++
++    private var entry: LibraryEntry? {
++        model.entries.first { $0.id.uuidString == selectedID && MixPlusBeam.isGame($0) }
++        ?? model.entries.last(where: MixPlusBeam.isGame)
++    }
++    private var ready: Bool { entry.map { (try? LibraryModel.executable($0.relativePath)) != nil } ?? false }
++    private var maxRate: Int { UIScreen.main.maximumFramesPerSecond }
++
++    var body: some View {
++        GeometryReader { geometry in
++            ScrollView {
++                VStack(alignment: .leading, spacing: 20) {
++                    HStack {
++                        VStack(alignment: .leading, spacing: 4) {
++                            Text("MixPlus Drive").font(.system(size: 27, weight: .black, design: .rounded))
++                            Text("محاكي ألعاب الكمبيوتر • Madeira").font(.caption).foregroundStyle(.secondary)
++                        }
++                        Spacer()
++                        Button { enableJIT() } label: {
++                            Label(jit.enabled ? "JIT مفعّل" : "تفعيل JIT", systemImage: jit.enabled ? "bolt.fill" : "bolt")
++                                .font(.subheadline.weight(.semibold)).padding(10)
++                                .background(accent.opacity(0.16), in: Capsule())
++                        }.disabled(jit.enabled || busy)
++                    }
++                    Picker("الأقسام", selection: $page) {
++                        Text("اللعبة").tag(0)
++                        Text("المودات").tag(1)
++                        Text("التحكم").tag(2)
++                    }.pickerStyle(.segmented)
++                    if page == 0 {
++                        if geometry.size.width >= 730 {
++                            HStack(alignment: .top, spacing: 18) {
++                                hero.frame(maxWidth: .infinity)
++                                performance.frame(width: min(320, geometry.size.width * 0.36))
++                            }
++                        } else { hero; performance }
++                    } else if page == 1 { modSection }
++                    else { controlsSection }
++                    if busy {
++                        VStack(alignment: .leading, spacing: 8) {
++                            Text(status).font(.callout)
++                            if let progress { ProgressView(value: progress).tint(accent) }
++                            else { ProgressView().tint(accent) }
++                        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
++                         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
++                    }
++                    if !busy && !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
++                    Text("المحرك: Madeira • GPL-3.0-or-later • محاكي تجريبي").font(.caption2).foregroundStyle(.secondary)
++                }.padding(22).frame(maxWidth: 1100).frame(maxWidth: .infinity)
++            }
++            .background(base.ignoresSafeArea())
++        }
++        .environment(\.layoutDirection, .rightToLeft)
++        .preferredColorScheme(.dark)
++        .tint(accent)
++        .fileImporter(isPresented: $showImporter, allowedContentTypes: importingMods ? [.zip] : [.folder, .zip], allowsMultipleSelection: importingMods) { result in
++            switch result {
++            case .success(let urls):
++                if importingMods { addMods(urls) }
++                else if let url = urls.first { addGame(url) }
++            case .failure(let error): problem = error.localizedDescription
++            }
++        }
++        .alert("تنبيه", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
++            Button("حسنًا", role: .cancel) { problem = nil }
++        } message: { Text(problem ?? "") }
++        .confirmationDialog("حذف المود نهائيًا؟", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }), titleVisibility: .visible) {
++            Button("حذف", role: .destructive) { if let mod = pendingDelete { change(mod, remove: true) }; pendingDelete = nil }
++            Button("إلغاء", role: .cancel) { pendingDelete = nil }
++        } message: { Text(pendingDelete?.name ?? "") }
++        .onAppear {
++            if fps == 3 && !ProMotionIntent.has30Cap { fps = 1 }
++            if fps == 0 && maxRate < 120 { fps = 1 }
++            refreshMods()
++        }
++    }
++
++    private var hero: some View {
++        VStack(alignment: .leading, spacing: 18) {
++            HStack {
++                Image(systemName: "car.side.fill").font(.system(size: 65, weight: .light)).foregroundStyle(accent)
++                Spacer()
++                Image(systemName: ready ? "checkmark.shield.fill" : "externaldrive.badge.plus")
++                    .font(.title2).foregroundStyle(ready ? Color.green : Color.orange)
++            }
++            VStack(alignment: .leading, spacing: 5) {
++                Text("BEAMNG.DRIVE").font(.system(size: 32, weight: .heavy, design: .default))
++                    .minimumScaleFactor(0.65).lineLimit(1).environment(\.layoutDirection, .leftToRight)
++                Text(ready ? "ملفات اللعبة موجودة" : "لم يتم استيراد ملفات اللعبة").foregroundStyle(.secondary)
++            }
++            Button { startGame() } label: {
++                Label("تشغيل اللعبة", systemImage: "play.fill")
++                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 15)
++                    .foregroundStyle(.black).background(accent, in: RoundedRectangle(cornerRadius: 12))
++            }.buttonStyle(.plain).disabled(!ready || busy).opacity(ready && !busy ? 1 : 0.45)
++            Button { importingMods = false; showImporter = true } label: {
++                Label(ready ? "استيراد نسخة أخرى" : "استيراد ملفات اللعبة", systemImage: "folder.badge.plus")
++                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 13)
++                    .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
++            }.buttonStyle(.plain).disabled(busy)
++            Text("اختر مجلد اللعبة الكامل أو ZIP لنسخة Windows x64 التي تملكها. لا تُرفق اللعبة داخل التطبيق.")
++                .font(.footnote).foregroundStyle(.secondary)
++        }
++        .padding(25)
++        .background(LinearGradient(colors: [Color(red: 0.13, green: 0.23, blue: 0.37), base, Color(red: 0.23, green: 0.13, blue: 0.08)], startPoint: .topLeading, endPoint: .bottomTrailing),
++                    in: RoundedRectangle(cornerRadius: 24))
++        .overlay(RoundedRectangle(cornerRadius: 24).strokeBorder(.white.opacity(0.12)))
++    }
++
++    private var performance: some View {
++        VStack(alignment: .leading, spacing: 12) {
++            Label("الأداء", systemImage: "gauge.with.dots.needle.67percent").font(.headline)
++            fpsCard(3, label: "30 FPS", subtitle: "توفير البطارية", symbol: "battery.50percent", available: ProMotionIntent.has30Cap)
++            fpsCard(1, label: "60 FPS", subtitle: "الأداء المتوازن", symbol: "speedometer", available: true)
++            fpsCard(0, label: maxRate >= 120 ? "120 FPS" : "أقصى تحديث", subtitle: "حسب شاشة الجهاز", symbol: "bolt.fill", available: maxRate >= 120)
++            Text("هذه حدود مستهدفة وليست ضمانًا لمعدل الإطارات الفعلي.").font(.caption).foregroundStyle(.secondary)
++        }.padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
++    }
++
++    private func fpsCard(_ mode: Int, label: String, subtitle: String, symbol: String, available: Bool) -> some View {
++        Button { fps = mode } label: {
++            HStack(spacing: 12) {
++                Image(systemName: symbol).font(.title2).foregroundStyle(accent)
++                VStack(alignment: .leading, spacing: 2) {
++                    Text(label).font(.system(size: 23, weight: .bold, design: .rounded))
++                    Text(available ? subtitle : "غير مدعوم على هذا الجهاز").font(.caption).foregroundStyle(.secondary)
++                }
++                Spacer()
++                if fps == mode { Image(systemName: "checkmark.circle.fill").foregroundStyle(accent) }
++            }.padding(14).background(fps == mode ? accent.opacity(0.16) : .white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
++        }.buttonStyle(.plain).disabled(!available || busy).opacity(available ? 1 : 0.45)
++    }
++
++    private var modSection: some View {
++        VStack(alignment: .leading, spacing: 13) {
++            HStack {
++                Text("المودات").font(.title2.bold())
++                Spacer()
++                Button { importingMods = true; showImporter = true } label: { Label("تركيب مود", systemImage: "plus.circle.fill").font(.headline) }.disabled(busy)
++            }
++            Text("استورد ZIP من الملفات. المود يبقى مضغوطًا في مجلد mods الفعلي للعبة. استخدم مودات موثوقة ومتوافقة مع إصدارك.").font(.footnote).foregroundStyle(.secondary)
++            if mods.isEmpty {
++                ContentUnavailableView("لا توجد مودات", systemImage: "shippingbox", description: Text("اضغط تركيب مود واختر ملفًا مضغوطًا."))
++            }
++            ForEach(mods) { mod in
++                HStack(spacing: 12) {
++                    Image(systemName: mod.kind.contains("سيارات") ? "car.fill" : mod.kind.contains("مابات") ? "map.fill" : "shippingbox.fill")
++                        .font(.title2).foregroundStyle(accent).frame(width: 40)
++                    VStack(alignment: .leading, spacing: 4) {
++                        Text(mod.title).font(.headline).lineLimit(2)
++                        Text(mod.kind + " • " + ByteCountFormatter.string(fromByteCount: mod.bytes, countStyle: .file))
++                            .font(.caption).foregroundStyle(.secondary)
++                    }
++                    Spacer()
++                    Toggle(mod.enabled ? "تشغيل" : "إيقاف", isOn: Binding(get: { mod.enabled }, set: { _ in change(mod, remove: false) }))
++                        .labelsHidden().disabled(busy).accessibilityLabel(mod.enabled ? "تعطيل المود" : "تفعيل المود")
++                    Button(role: .destructive) { pendingDelete = mod } label: { Image(systemName: "trash") }.disabled(busy)
++                }.padding(15).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
++            }
++            Button { refreshMods() } label: { Label("تحديث المودات", systemImage: "arrow.clockwise") }.disabled(busy)
++        }
++    }
++
++    private var controlsSection: some View {
++        VStack(alignment: .leading, spacing: 15) {
++            Text("أزرار القيادة باللمس").font(.title2.bold())
++            Text("يتم إرسال المفاتيح إلى اللعبة نفسها عبر Madeira. اختر تحرير التحكم داخل الجلسة لتحريك الأزرار وتغيير وظائفها.")
++                .font(.footnote).foregroundStyle(.secondary)
++            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 10) {
++                ForEach(MixPlusDrivingControls.buttons, id: \.vk) { item in
++                    VStack(spacing: 6) {
++                        Image(systemName: item.symbol).font(.title2)
++                        Text(item.label).font(.caption.weight(.semibold))
++                    }.frame(maxWidth: .infinity, minHeight: 62)
++                     .background(accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 13))
++                }
++            }
++            LabeledContent("شفافية الأزرار") { Slider(value: $opacity, in: 0.15...1).frame(maxWidth: 260) }
++            LabeledContent("حجم الأزرار") { Slider(value: $controlSize, in: 0.5...1.5).frame(maxWidth: 260) }
++            Button { resetControls() } label: { Label("إعادة توزيع أزرار القيادة", systemImage: "arrow.counterclockwise") }.disabled(busy)
++        }.padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
++    }
++
++    private func startGame() {
++        guard var entry, ready, !busy else { return }
++        do { try MixPlusBeam.prepareFolders() }
++        catch { problem = error.localizedDescription; return }
++        // The per-game profile is passed to the normal JIT/Wine/FEX renderer.
++        let alreadyConfigured = entry.arguments == MixPlusBeam.userArgument
++        entry.arguments = MixPlusBeam.userArgument
++        entry.touchControls = true
++        if entry.controls?.isEmpty != false || !alreadyConfigured {
++            entry.controls = MixPlusDrivingControls.layout(for: ControlPresetsModel.currentScreen())
++            entry.controlLayout = MixPlusDrivingControls.id
++            entry.zones = []
++        }
++        entry.controlOpacity = opacity
++        entry.controlSize = controlSize
++        entry.fpsMode = fps == 3 && !ProMotionIntent.has30Cap ? 1 : fps
++        entry.performance = true
++        model.save(entry)
++        play(entry)
++    }
++
++    private func resetControls() {
++        guard var entry else { status = "سيتم استخدام أزرار القيادة عند استيراد اللعبة."; return }
++        entry.controls = MixPlusDrivingControls.layout(for: ControlPresetsModel.currentScreen())
++        entry.controlLayout = MixPlusDrivingControls.id
++        entry.zones = []
++        entry.touchControls = true
++        model.save(entry)
++        status = "تمت إعادة توزيع الأزرار."
++    }
++
++    private func addGame(_ url: URL) {
++        busy = true; status = "جاري استيراد اللعبة…"; progress = nil
++        Task { @MainActor in
++            defer { busy = false; progress = nil }
++            do {
++                let relative = try await Task.detached(priority: .userInitiated) {
++                    try MixPlusBeam.importGame(url) { fraction in
++                        DispatchQueue.main.async { progress = fraction }
++                    }
++                }.value
++                let file = LibraryModel.drive.appendingPathComponent(relative)
++                var newEntry = try LibraryModel.inspect(file)
++                newEntry.title = "BeamNG.drive"
++                newEntry.arguments = MixPlusBeam.userArgument
++                newEntry.touchControls = true
++                newEntry.controls = MixPlusDrivingControls.layout(for: ControlPresetsModel.currentScreen())
++                newEntry.controlLayout = MixPlusDrivingControls.id
++                newEntry.zones = []
++                newEntry.fpsMode = fps
++                newEntry.controlOpacity = opacity
++                newEntry.controlSize = controlSize
++                newEntry.performance = true
++                model.save(newEntry)
++                guard model.entries.contains(where: { $0.id == newEntry.id }) else { throw MixPlusBeam.Failure(message: "استوردت الملفات، لكن تعذر تسجيلها في المكتبة.") }
++                selectedID = newEntry.id.uuidString
++                status = "تم استيراد ملفات اللعبة. فعّل JIT ثم اضغط تشغيل."
++            } catch { problem = error.localizedDescription; status = "" }
++        }
++    }
++
++    private func addMods(_ urls: [URL]) {
++        guard !urls.isEmpty else { return }
++        busy = true; progress = nil; status = "جاري تركيب المودات…"
++        Task { @MainActor in
++            defer { busy = false; progress = nil }
++            let results = await Task.detached(priority: .userInitiated) {
++                var success = 0; var errors: [String] = []
++                for url in urls {
++                    do { try MixPlusBeam.importMod(url); success += 1 }
++                    catch { errors.append(url.lastPathComponent + ": " + error.localizedDescription) }
++                }
++                let records = (try? MixPlusBeam.listMods()) ?? []
++                return (success, errors, records)
++            }.value
++            mods = results.2
++            status = "تم تركيب \(results.0) مود."
++            if !results.1.isEmpty { problem = results.1.joined(separator: "\n") }
++        }
++    }
++
++    private func refreshMods() {
++        guard !busy else { return }
++        busy = true; progress = nil; status = "جاري قراءة المودات…"
++        Task { @MainActor in
++            defer { busy = false; progress = nil }
++            do { mods = try await Task.detached(priority: .utility) { try MixPlusBeam.listMods() }.value; status = "" }
++            catch { problem = error.localizedDescription; status = "" }
++        }
++    }
++
++    private func change(_ mod: MixPlusBeam.Mod, remove: Bool) {
++        guard !busy else { return }
++        busy = true; progress = nil; status = "جاري تحديث المود…"
++        Task { @MainActor in
++            defer { busy = false; progress = nil }
++            do {
++                mods = try await Task.detached(priority: .utility) {
++                    if remove { try MixPlusBeam.delete(mod) } else { try MixPlusBeam.toggle(mod) }
++                    return try MixPlusBeam.listMods()
++                }.value
++                status = remove ? "تم حذف المود." : (mod.enabled ? "تم تعطيل المود." : "تم تفعيل المود.")
++            } catch { problem = error.localizedDescription; status = "" }
++        }
++    }
++}
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -4106,6 +4106,9 @@
+     var padBinding: String?
+     /// Locked in place: the editor selects it but will not move or resize it.
+     var locked: Bool?
++    /// Optional original driving labels; the action is still the actual input.
++    var displayLabel: String?
++    var displaySymbol: String?
+ }
+ 
+ final class TouchControlsModel: ObservableObject {
+@@ -4685,9 +4688,18 @@
+             } else {
+                 // The label is the glass's content (see glassFace), so it is drawn
+                 // on top of the glass rather than blurred underneath it.
+-                Text(control.action.label)
+-                    .font(.system(size: diameter * (control.action.label.count > 2 ? 0.22 : 0.34),
+-                                  weight: .medium))
++                Group {
++                    if let glyph = control.displaySymbol, let title = control.displayLabel {
++                        VStack(spacing: 1) {
++                            Image(systemName: glyph).font(.system(size: diameter * 0.30, weight: .semibold))
++                            Text(title).font(.system(size: diameter * 0.17, weight: .semibold))
++                                .lineLimit(1).minimumScaleFactor(0.55)
++                        }.padding(3)
++                    } else {
++                        Text(control.action.label)
++                            .font(.system(size: diameter * (control.action.label.count > 2 ? 0.22 : 0.34), weight: .medium))
++                    }
++                }
+                     .foregroundStyle(.white.opacity(isDown ? 1.0 : 0.85))
+                     .frame(width: size.width, height: size.height)
+                     .glassFace(GlassShape(circle: true, solid: solid))
+@@ -5079,7 +5091,13 @@
+         let on = control.action == action
+         return Button {
+             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+-            if let i = m.index(of: control.id) { m.controls[i].action = action }
++            if let i = m.index(of: control.id) {
++                if m.controls[i].action != action {
++                    m.controls[i].displayLabel = nil
++                    m.controls[i].displaySymbol = nil
++                }
++                m.controls[i].action = action
++            }
+         } label: {
+             Text(label)
+                 .font(.system(size: 12, weight: .medium))
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -3324,7 +3324,7 @@
+     @State private var focused: UUID?
+     @ObservedObject private var controller = LibraryController.shared
+     @ObservedObject private var input = InputSettings.shared
+-    @State private var tab = 0
++    @State private var tab = 2
+     // The interface the next start uses (FrontendChoice).
+     @State private var developerUI = !FrontendChoice.preferNew
+     @State private var restartNotice = false
+@@ -3381,20 +3381,27 @@
+         // glass selection slides between the tabs and follows a drag. Icons only; the
+         // names stay for VoiceOver.
+         TabView(selection: Binding(get: { tab }, set: { switchTab(to: $0) })) {
++            MixPlusBeamHome(play: play, enableJIT: enableJIT)
++                .tabItem { Label("القيادة", systemImage: "steeringwheel") }
++                .tag(2)
+             // The card layouts: the zoomable page or the original one (LibraryGridArm).
+             Group { if LibraryGridArm.zoomable(setting: zoomableGrid, layout: layout) { zoomableLibrary } else { library } }
+                 .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+-                .tabItem { Image(systemName: "square.grid.2x2.fill").accessibilityLabel("Library") }
++                .tabItem { Label("المكتبة", systemImage: "square.grid.2x2.fill") }
+                 .tag(0)
+             settingsTab
+-                .tabItem { Image(systemName: "gearshape.fill").accessibilityLabel("Settings") }
++                .tabItem { Label("الإعدادات", systemImage: "gearshape.fill") }
+                 .tag(1)
+         }
+         // The system search field (Liquid Glass on iOS 26) in the title's place, left
+         // of the library's buttons, on both tabs; each tab keeps its own text.
+-        .background(LibraryNavSearch(text: tab == 0 ? $search : $settingsSearch,
+-                                     placeholder: tab == 0 ? L("Search your library") : L("Search settings"))
+-            .frame(width: 0, height: 0))
++        .background {
++            if tab != 2 {
++                LibraryNavSearch(text: tab == 0 ? $search : $settingsSearch,
++                                 placeholder: tab == 0 ? L("Search your library") : L("Search settings"))
++                    .frame(width: 0, height: 0)
++            }
++        }
+         // Each tab is hosted by the tab bar controller, so a toolbar set inside a tab
+         // would not reach the navigation bar: the library's lives here.
+         // The title is a large leading toolbar item, level with the library's
+@@ -3403,8 +3410,8 @@
+         // which iOS 26 draws as a Liquid Glass morph between the two.
+         .navigationTitle("")
+         .toolbar {
+-            LibraryLargeTitle()
+-            if tab == 0 { libraryToolbar } else { settingsToolbar }
++            if tab != 2 { LibraryLargeTitle() }
++            if tab == 0 { libraryToolbar } else if tab == 1 { settingsToolbar }
+         }
+         // On the tab view, not inside one tab's page: an alert attached to the Library
+         // page cannot present while Settings is showing, so an error raised there (its
+@@ -3435,7 +3442,7 @@
+         .onAppear { GlassSkin.shared.start() }
+         .onDisappear { GlassSkin.shared.stop() }
+         .onReceive(controller.commands) { command in
+-            if selected == nil, !browser, !onboarding.presented, command == "tab" { switchTab(to: 1 - tab) }
++            if selected == nil, !browser, !onboarding.presented, command == "tab" { switchTab(to: tab == 2 ? 0 : tab == 0 ? 1 : 2) }
+         }
+     }
+     @ToolbarContentBuilder private var libraryToolbar: some ToolbarContent {
+diff --git a/app/Madeira/TouchControlPresets.swift b/app/Madeira/TouchControlPresets.swift
+--- a/app/Madeira/TouchControlPresets.swift
++++ b/app/Madeira/TouchControlPresets.swift
+@@ -229,12 +229,90 @@
+     }
+ }
+ 
++
++/// BeamNG's default Windows keyboard bindings. The host sends the actual VK
++/// key-down / key-up through the pre-existing TouchControlButton input path.
++/// Only display titles/symbols are customized, not the input engine.
++enum MixPlusDrivingControls {
++    static let id = "builtin.mixplus.beam"
++    static let name = "قيادة BeamNG باللمس"
++
++    struct DrivingButton {
++        let vk: Int32
++        let label: String
++        let symbol: String
++    }
++
++    static let buttons: [DrivingButton] = [
++        .init(vk: 0x25, label: "يسار", symbol: "chevron.left"),
++        .init(vk: 0x27, label: "يمين", symbol: "chevron.right"),
++        .init(vk: 0x26, label: "بنزين", symbol: "arrow.up"),
++        .init(vk: 0x28, label: "فرامل", symbol: "arrow.down"),
++        .init(vk: 0x20, label: "هاند بريك", symbol: "hand.raised.fill"),
++        .init(vk: 0x48, label: "بوري", symbol: "speaker.wave.2.fill"),
++        .init(vk: 0x4E, label: "أنوار", symbol: "light.max"),
++        .init(vk: 0x43, label: "كاميرا", symbol: "camera.fill"),
++        .init(vk: 0x58, label: "قير +", symbol: "plus"),
++        .init(vk: 0x5A, label: "قير −", symbol: "minus"),
++        .init(vk: 0x52, label: "إصلاح", symbol: "arrow.counterclockwise"),
++        .init(vk: 0x51, label: "نوع القير", symbol: "gearshape"),
++        .init(vk: 0x1B, label: "القائمة", symbol: "pause.fill"),
++        .init(vk: 0x0D, label: "اختيار", symbol: "checkmark")
++    ]
++
++    static func layout(for screen: ControlPresetScreen) -> [TouchControl] {
++        let s = screen.landscape
++        let w = s.width, h = s.height
++        guard w > 0, h > 0 else { return [] }
++        let k = min(max(h / 400, 0.8), 1.30)
++        let (l, r, t, b) = ControlPresetLayout.margins(s)
++        let big = 1.07 * k, small = 0.67 * k
++        let bigD = 64 * big, smallD = 64 * small
++        let gap = 9 * k
++        var result: [TouchControl] = []
++        func add(_ code: Int32, _ x: Double, _ y: Double, _ scale: Double) {
++            guard let descriptor = buttons.first(where: { $0.vk == code }) else { return }
++            var button = TouchControl()
++            button.action = .key(code)
++            button.displayLabel = descriptor.label
++            button.displaySymbol = descriptor.symbol
++            button.nx = x / w; button.ny = y / h; button.scale = scale
++            result.append(button)
++        }
++        let left = l + bigD / 2 + gap
++        let right = w - r - bigD / 2 - gap
++        let bottom = h - b - bigD / 2 - gap
++        add(0x25, left, bottom, big)
++        add(0x27, left + bigD + gap, bottom, big)
++        add(0x26, right, bottom, big)
++        add(0x28, right - bigD - gap, bottom, big)
++        add(0x20, right, bottom - bigD - gap, big)
++        // Two edge clusters leave the central runtime menu and road visible.
++        let top = t + smallD / 2 + gap
++        let x0 = l + smallD / 2 + gap
++        let x1 = w - r - smallD / 2 - gap
++        let step = smallD + gap
++        add(0x48, x0, top, small)
++        add(0x4E, x0 + step, top, small)
++        add(0x43, x0 + 2 * step, top, small)
++        add(0x52, x0, top + step, small)
++        add(0x1B, x1, top, small)
++        add(0x0D, x1 - step, top, small)
++        add(0x51, x1 - 2 * step, top, small)
++        add(0x58, x1, top + step, small)
++        add(0x5A, x1 - step, top + step, small)
++        return result
++    }
++}
++
+ /// The layout list: built-ins (read-only, in code), then the user's own
+ /// (persisted). Pure value type; `ControlPresetsModel` owns the file.
+ struct ControlPresetStore: Equatable {
+     static let builtIns: [ControlPreset] = [
+         ControlPreset(id: ControlPresetLayout.xboxID, name: ControlPresetLayout.xboxName,
+                       controls: ControlPresetLayout.xbox(for: .referencePhone)),
++        ControlPreset(id: MixPlusDrivingControls.id, name: MixPlusDrivingControls.name,
++                      controls: MixPlusDrivingControls.layout(for: .referencePhone)),
+     ]
+     static let maxNameLength = 40
+ 
+@@ -336,6 +414,10 @@
+         var controls = p.controls
+         if p.id == ControlPresetLayout.xboxID, let screen {
+             let fitted = ControlPresetLayout.xbox(for: screen)
++            if !fitted.isEmpty { controls = fitted }
++        }
++        if p.id == MixPlusDrivingControls.id, let screen {
++            let fitted = MixPlusDrivingControls.layout(for: screen)
+             if !fitted.isEmpty { controls = fitted }
+         }
+         return controls.map { c in
+diff --git a/app/Madeira/GameRecommendations.swift b/app/Madeira/GameRecommendations.swift
+--- a/app/Madeira/GameRecommendations.swift
++++ b/app/Madeira/GameRecommendations.swift
+@@ -1431,7 +1431,7 @@
+         SteamTitle(appIDs: [239140], folders: ["dying light"],
+                    programs: ["dyinglightgame.exe"], steamPrograms: [], list: dyingLight),
+         SteamTitle(appIDs: [284160], folders: ["beamng.drive"],
+-                   programs: ["beamng.drive.exe"], steamPrograms: [], list: beamngDrive),
++                   programs: ["beamng.drive.exe", "beamng.drive.x64.exe"], steamPrograms: [], list: beamngDrive),
+         SteamTitle(appIDs: [3470630], folders: ["monster_hunter_stories_3_twisted_reflection_trial"],
+                    programs: ["monster_hunter_stories_3_twisted_reflection_trial.exe"], steamPrograms: [], list: monsterHunterStories3Trial),
+         SteamTitle(appIDs: [787480], folders: ["phoenix wright ace attorney trilogy"],
+diff --git a/app/Madeira/Localizable.xcstrings b/app/Madeira/Localizable.xcstrings
+--- a/app/Madeira/Localizable.xcstrings
++++ b/app/Madeira/Localizable.xcstrings
+@@ -1198,6 +1198,12 @@
+             "state": "translated",
+             "value": "绝对"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "مطلق"
++          }
+         }
+       }
+     },
+@@ -1478,6 +1484,12 @@
+             "state": "translated",
+             "value": "添加可执行文件"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "إضافة ملف تشغيل"
++          }
+         }
+       }
+     },
+@@ -2078,6 +2090,12 @@
+             "state": "translated",
+             "value": "外观"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "المظهر"
++          }
+         }
+       }
+     },
+@@ -2278,6 +2296,12 @@
+             "state": "translated",
+             "value": "画面比例与缩放"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "نسبة العرض والتحجيم"
++          }
+         }
+       }
+     },
+@@ -3078,6 +3102,12 @@
+             "state": "translated",
+             "value": "取消"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "إلغاء"
++          }
+         }
+       }
+     },
+@@ -3318,6 +3348,12 @@
+             "state": "translated",
+             "value": "卡片"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "بطاقات"
++          }
+         }
+       }
+     },
+@@ -3958,6 +3994,12 @@
+             "state": "translated",
+             "value": "关闭 Madeira"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "إغلاق المحاكي"
++          }
+         }
+       }
+     },
+@@ -4478,6 +4520,12 @@
+             "state": "translated",
+             "value": "控件不透明度"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "شفافية الأزرار"
++          }
+         }
+       }
+     },
+@@ -4518,6 +4566,12 @@
+             "state": "translated",
+             "value": "控件大小"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "حجم الأزرار"
++          }
+         }
+       }
+     },
+@@ -4558,6 +4612,12 @@
+             "state": "translated",
+             "value": "手柄"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "يد التحكم"
++          }
+         }
+       }
+     },
+@@ -4598,6 +4658,12 @@
+             "state": "translated",
+             "value": "手柄按键绑定"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تعيين الأزرار"
++          }
+         }
+       }
+     },
+@@ -4718,6 +4784,12 @@
+             "state": "translated",
+             "value": "手柄布局"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "توزيع أزرار التحكم"
++          }
+         }
+       }
+     },
+@@ -4878,6 +4950,12 @@
+             "state": "translated",
+             "value": "无法启用 JIT"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تعذر تفعيل JIT"
++          }
+         }
+       }
+     },
+@@ -5678,6 +5756,12 @@
+             "state": "translated",
+             "value": "删除"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "حذف"
++          }
+         }
+       }
+     },
+@@ -5838,6 +5922,12 @@
+             "state": "translated",
+             "value": "诊断"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "التشخيص"
++          }
+         }
+       }
+     },
+@@ -6158,6 +6248,12 @@
+             "state": "translated",
+             "value": "显示"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "العرض"
++          }
+         }
+       }
+     },
+@@ -6198,6 +6294,12 @@
+             "state": "translated",
+             "value": "屏幕最高刷新率"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "أقصى معدل للشاشة"
++          }
+         }
+       }
+     },
+@@ -6278,6 +6380,12 @@
+             "state": "translated",
+             "value": "完成"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تم"
++          }
+         }
+       }
+     },
+@@ -6838,6 +6946,12 @@
+             "state": "translated",
+             "value": "节能模式"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "وضع توفير الطاقة"
++          }
+         }
+       }
+     },
+@@ -6958,6 +7072,12 @@
+             "state": "translated",
+             "value": "编辑控件"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تعديل الأزرار"
++          }
+         }
+       }
+     },
+@@ -6998,6 +7118,12 @@
+             "state": "translated",
+             "value": "启用 JIT"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تفعيل JIT"
++          }
+         }
+       }
+     },
+@@ -7678,6 +7804,12 @@
+             "state": "translated",
+             "value": "扩展日志"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "السجل المفصل"
++          }
+         }
+       }
+     },
+@@ -7918,6 +8050,12 @@
+             "state": "translated",
+             "value": "帧率上限"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "حد الإطارات"
++          }
+         }
+       }
+     },
+@@ -8518,6 +8656,12 @@
+             "state": "translated",
+             "value": "文件夹体积"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "حجم المجلد"
++          }
+         }
+       }
+     },
+@@ -9398,6 +9542,12 @@
+             "state": "translated",
+             "value": "游戏详情"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تفاصيل اللعبة"
++          }
+         }
+       }
+     },
+@@ -10038,6 +10188,12 @@
+             "state": "translated",
+             "value": "图形"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الرسومات"
++          }
+         }
+       }
+     },
+@@ -10198,6 +10354,12 @@
+             "state": "translated",
+             "value": "陀螺仪瞄准与连发"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الجيروسكوب والتيربو"
++          }
+         }
+       }
+     },
+@@ -10798,6 +10960,12 @@
+             "state": "translated",
+             "value": "已安装"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "مثبت"
++          }
+         }
+       }
+     },
+@@ -11438,6 +11606,12 @@
+             "state": "translated",
+             "value": "JIT 已启用"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "JIT مفعّل"
++          }
+         }
+       }
+     },
+@@ -11558,6 +11732,12 @@
+             "state": "translated",
+             "value": "JIT 未启用"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "JIT غير مفعّل"
++          }
+         }
+       }
+     },
+@@ -11838,6 +12018,12 @@
+             "state": "translated",
+             "value": "保留当前控件？"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "هل تريد حفظ الأزرار الحالية؟"
++          }
+         }
+       }
+     },
+@@ -11958,6 +12144,12 @@
+             "state": "translated",
+             "value": "键盘"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "لوحة المفاتيح"
++          }
+         }
+       }
+     },
+@@ -12278,6 +12470,12 @@
+             "state": "translated",
+             "value": "上次游玩"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "آخر تشغيل"
++          }
+         }
+       }
+     },
+@@ -12318,6 +12516,12 @@
+             "state": "translated",
+             "value": "稍后"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "لاحقًا"
++          }
+         }
+       }
+     },
+@@ -12558,6 +12762,12 @@
+             "state": "translated",
+             "value": "游戏库"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "المكتبة"
++          }
+         }
+       }
+     },
+@@ -12678,6 +12888,12 @@
+             "state": "translated",
+             "value": "库选项"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "خيارات المكتبة"
++          }
+         }
+       }
+     },
+@@ -12798,6 +13014,12 @@
+             "state": "translated",
+             "value": "列表"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "قائمة"
++          }
+         }
+       }
+     },
+@@ -14158,6 +14380,12 @@
+             "state": "translated",
+             "value": "鼠标与指针"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الفأرة والمؤشر"
++          }
+         }
+       }
+     },
+@@ -14398,6 +14626,12 @@
+             "state": "translated",
+             "value": "名称"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الاسم"
++          }
+         }
+       }
+     },
+@@ -15278,6 +15512,12 @@
+             "state": "translated",
+             "value": "无"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "بدون"
++          }
+         }
+       }
+     },
+@@ -15838,6 +16078,12 @@
+             "state": "translated",
+             "value": "好"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "حسنًا"
++          }
+         }
+       }
+     },
+@@ -16078,6 +16324,12 @@
+             "state": "translated",
+             "value": "屏幕上"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "على الشاشة"
++          }
+         }
+       }
+     },
+@@ -16238,6 +16490,12 @@
+             "state": "translated",
+             "value": "不透明度"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الشفافية"
++          }
+         }
+       }
+     },
+@@ -16598,6 +16856,12 @@
+             "state": "translated",
+             "value": "其他游戏"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "ألعاب أخرى"
++          }
+         }
+       }
+     },
+@@ -17598,6 +17862,12 @@
+             "state": "translated",
+             "value": "性能浮层"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "إظهار الأداء"
++          }
+         }
+       }
+     },
+@@ -17678,6 +17948,12 @@
+             "state": "translated",
+             "value": "平台"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "المنصة"
++          }
+         }
+       }
+     },
+@@ -17718,6 +17994,12 @@
+             "state": "translated",
+             "value": "开始"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تشغيل"
++          }
+         }
+       }
+     },
+@@ -18118,6 +18400,12 @@
+             "state": "translated",
+             "value": "退出游戏"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "إغلاق اللعبة"
++          }
+         }
+       }
+     },
+@@ -18158,6 +18446,12 @@
+             "state": "translated",
+             "value": "可以游玩"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "جاهز للعب"
++          }
+         }
+       }
+     },
+@@ -18198,6 +18492,12 @@
+             "state": "translated",
+             "value": "最近添加"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "المضاف حديثًا"
++          }
+         }
+       }
+     },
+@@ -18678,6 +18978,12 @@
+             "state": "translated",
+             "value": "相对"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "نسبي"
++          }
+         }
+       }
+     },
+@@ -19278,6 +19584,12 @@
+             "state": "translated",
+             "value": "替换"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "استبدال"
++          }
+         }
+       }
+     },
+@@ -19478,6 +19790,12 @@
+             "state": "translated",
+             "value": "重置"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "إعادة تعيين"
++          }
+         }
+       }
+     },
+@@ -19878,6 +20196,12 @@
+             "state": "translated",
+             "value": "分辨率"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الدقة"
++          }
+         }
+       }
+     },
+@@ -19918,6 +20242,12 @@
+             "state": "translated",
+             "value": "重启 Madeira"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "إعادة تشغيل المحاكي"
++          }
+         }
+       }
+     },
+@@ -20598,6 +20928,12 @@
+             "state": "translated",
+             "value": "保存"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "حفظ"
++          }
+         }
+       }
+     },
+@@ -20798,6 +21134,12 @@
+             "state": "translated",
+             "value": "搜索设置"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "ابحث في الإعدادات"
++          }
+         }
+       }
+     },
+@@ -20838,6 +21180,12 @@
+             "state": "translated",
+             "value": "搜索你的库"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "ابحث في المكتبة"
++          }
+         }
+       }
+     },
+@@ -21118,6 +21466,12 @@
+             "state": "translated",
+             "value": "会话"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "جلسة اللعب"
++          }
+         }
+       }
+     },
+@@ -22838,6 +23192,12 @@
+             "state": "translated",
+             "value": "大小"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الحجم"
++          }
+         }
+       }
+     },
+@@ -23478,6 +23838,12 @@
+             "state": "translated",
+             "value": "Steam"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "Steam"
++          }
+         }
+       }
+     },
+@@ -25118,6 +25484,12 @@
+             "state": "translated",
+             "value": "屏幕上的控件没有保存在任何布局里。"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "لم تحفظ أزرار الشاشة في توزيع."
++          }
+         }
+       }
+     },
+@@ -26638,6 +27010,12 @@
+             "state": "translated",
+             "value": "触控"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "لمس"
++          }
+         }
+       }
+     },
+@@ -26678,6 +27056,12 @@
+             "state": "translated",
+             "value": "触控操作"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "أزرار اللمس"
++          }
+         }
+       }
+     },
+@@ -26918,6 +27302,12 @@
+             "state": "translated",
+             "value": "不限制"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "بلا حد"
++          }
+         }
+       }
+     },
+@@ -29238,6 +29628,12 @@
+             "state": "translated",
+             "value": "工作文件夹（默认：程序所在文件夹）"
+           }
++        },
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "مجلد التشغيل (الافتراضي: مجلد البرنامج)"
++          }
+         }
+       }
+     },
+@@ -30157,10 +30553,250 @@
+           "stringUnit": {
+             "state": "translated",
+             "value": "x87 精度"
++          }
++        }
++      }
++    },
++    "Settings": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الإعدادات"
++          }
++        }
++      }
++    },
++    "Done editing controls": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "إنهاء تعديل الأزرار"
++          }
++        }
++      }
++    },
++    "Button style": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "شكل الأزرار"
++          }
++        }
++      }
++    },
++    "Pause": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "إيقاف مؤقت"
++          }
++        }
++      }
++    },
++    "Stop": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "إيقاف"
++          }
++        }
++      }
++    },
++    "Starting…": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "جاري التشغيل…"
++          }
++        }
++      }
++    },
++    "New layout": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "توزيع جديد"
++          }
++        }
++      }
++    },
++    "Lock control": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "قفل الزر"
++          }
++        }
++      }
++    },
++    "Unlock control": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "فتح قفل الزر"
++          }
++        }
++      }
++    },
++    "Edit": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تعديل"
++          }
++        }
++      }
++    },
++    "Glass": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "زجاجي"
++          }
++        }
++      }
++    },
++    "Solid": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "صلب"
++          }
++        }
++      }
++    },
++    "Battery": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "البطارية"
++          }
++        }
++      }
++    },
++    "RAM": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الذاكرة"
++          }
++        }
++      }
++    },
++    "Frame time": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "زمن الإطار"
++          }
++        }
++      }
++    },
++    "FPS": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الإطارات"
++          }
++        }
++      }
++    },
++    "Exit": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "خروج"
++          }
++        }
++      }
++    },
++    "Resume": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "متابعة"
++          }
++        }
++      }
++    },
++    "Game": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "اللعبة"
++          }
++        }
++      }
++    },
++    "Games": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "الألعاب"
++          }
++        }
++      }
++    },
++    "Confirm": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "تأكيد"
++          }
++        }
++      }
++    },
++    "Back": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "رجوع"
++          }
++        }
++      }
++    },
++    "Controls": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "التحكم"
++          }
++        }
++      }
++    },
++    "Import": {
++      "localizations": {
++        "ar": {
++          "stringUnit": {
++            "state": "translated",
++            "value": "استيراد"
+           }
+         }
+       }
+     }
+   },
+   "version": "1.0"
+-}
+\ No newline at end of file
++}
+diff --git a/app/Madeira/Info.plist b/app/Madeira/Info.plist
+--- a/app/Madeira/Info.plist
++++ b/app/Madeira/Info.plist
+@@ -16,7 +16,7 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>en</string>
+ 	<key>CFBundleDisplayName</key>
+-	<string>Madeira</string>
++	<string>MixPlus Drive</string>
+ 	<key>CFBundleDocumentTypes</key>
+ 	<array>
+ 		<dict>
+diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
+--- a/app/Madeira.xcodeproj/project.pbxproj
++++ b/app/Madeira.xcodeproj/project.pbxproj
+@@ -99,6 +99,7 @@
+ 		A1000519 /* SwiftSteam/Helpers/SteamLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000519 /* SteamLog.swift */; };
+ 		A1000001 /* MadeiraApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000001 /* MadeiraApp.swift */; };
+ 		A1000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000002 /* ContentView.swift */; };
++		F1234567890ABCDEFABC0001 /* MixPlusBeam.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1234567890ABCDEFABC0002 /* MixPlusBeam.swift */; };
+ 		A1000003 /* LogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000003 /* LogStore.swift */; };
+ 		A1000077 /* MadeiraConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000077 /* MadeiraConfig.swift */; };
+ 		A1000004 /* JITAllocator.c in Sources */ = {isa = PBXBuildFile; fileRef = A2000004 /* JITAllocator.c */; };
+@@ -382,6 +383,7 @@
+ 		A2000519 /* SteamLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SwiftSteam/Helpers/SteamLog.swift"; sourceTree = "<group>"; };
+ 		A2000001 /* MadeiraApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MadeiraApp.swift; sourceTree = "<group>"; };
+ 		A2000002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
++		F1234567890ABCDEFABC0002 /* MixPlusBeam.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MixPlusBeam.swift; sourceTree = "<group>"; };
+ 		A2000003 /* LogStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogStore.swift; sourceTree = "<group>"; };
+ 		A2000077 /* MadeiraConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MadeiraConfig.swift; sourceTree = "<group>"; };
+ 		A2000004 /* JITAllocator.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = JITAllocator.c; sourceTree = "<group>"; };
+@@ -719,6 +721,7 @@
+ 				A2000260 /* PadKeyboardMouse.swift */,
+ 				A2000F51 /* PadAssist.swift */,
+ 				A2000002 /* ContentView.swift */,
++				F1234567890ABCDEFABC0002 /* MixPlusBeam.swift */,
+ 				A2000003 /* LogStore.swift */,
+ 				A2000077 /* MadeiraConfig.swift */,
+ 				A2000200 /* LogPattern.swift */,
+@@ -974,6 +977,7 @@
+ 			knownRegions = (
+ 				en,
+ 				Base,
++				ar,
+ 				de,
+ 				es,
+ 				ko,
+@@ -1184,6 +1188,7 @@
+ 				A1000260 /* PadKeyboardMouse.swift in Sources */,
+ 				A1000F51 /* PadAssist.swift in Sources */,
+ 				A1000002 /* ContentView.swift in Sources */,
++				F1234567890ABCDEFABC0001 /* MixPlusBeam.swift in Sources */,
+ 				A1000003 /* LogStore.swift in Sources */,
+ 				A1000077 /* MadeiraConfig.swift in Sources */,
+ 				A1000200 /* LogPattern.swift in Sources */,
+diff --git a/tests/host/check-control-presets.py b/tests/host/check-control-presets.py
+--- a/tests/host/check-control-presets.py
++++ b/tests/host/check-control-presets.py
+@@ -107,8 +107,8 @@
+ 
+ // --- The Xbox controller preset as data: what a user is offered and what each button does.
+ let builtIn = ControlPresetStore.builtIns
+-require(builtIn.count == 1 && builtIn[0].id == ControlPresetLayout.xboxID && builtIn[0].name == "Xbox controller",
+-        "one built-in, listed as \"Xbox controller\"")
++require(builtIn.count == 2 && builtIn[1].id == MixPlusDrivingControls.id && builtIn[0].id == ControlPresetLayout.xboxID && builtIn[0].name == "Xbox controller",
++        "two built-ins, Xbox listed as \"Xbox controller\"")
+ require(builtIn[0].controls.count == 18 && Set(builtIn[0].controls.compactMap { $0.action.padName }) == Set(expected),
+         "the built-in binds the 18 controller inputs, none twice")
+ require(builtIn[0].controls.allSatisfy { c in
+@@ -122,6 +122,21 @@
+ require(one.resolvedID(ControlPresetLayout.xboxID) == ControlPresetLayout.xboxID && one.resolvedID("u") == "u",
+         "a game's remembered built-in or custom layout resolves")
+ require(one.resolvedID("gone") == nil && one.resolvedID(nil) == nil, "a deleted or absent layout resolves to none")
++
++// --- MixPlus driving presets use real Windows virtual keys.
++for (label, screen) in screens {
++    let cs = MixPlusDrivingControls.layout(for: screen)
++    require(cs.count == MixPlusDrivingControls.buttons.count, "driving layout complete: " + label)
++    require(Set(cs.map { $0.action }).count == cs.count, "no duplicate driving keys: " + label)
++    require(cs.contains { $0.action == .key(0x26) && $0.displayLabel == "بنزين" }, "gas sends VK_UP: " + label)
++    require(cs.contains { $0.action == .key(0x20) && $0.displayLabel == "هاند بريك" }, "handbrake sends space: " + label)
++    let s = screen.landscape
++    let boxes = cs.map { ControlPresetLayout.box($0, screen: s) }
++    require(boxes.allSatisfy { $0.minX >= 0 && $0.minY >= 0 && $0.maxX <= s.width && $0.maxY <= s.height },
++            "driving controls on-screen: " + label)
++    require(boxes.enumerated().allSatisfy { (i, a) in boxes.dropFirst(i + 1).allSatisfy { !a.intersects($0) } },
++            "driving controls not overlapping: " + label)
++}
+ 
+ // --- The key sticks carry a glyph that tells them apart; nothing else does.
+ require(ControlAction.joystickWASD.stickGlyph == "keyboard", "the WASD stick's glyph is the keyboard")
